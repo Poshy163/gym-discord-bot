@@ -1,6 +1,7 @@
 """The restricted profile stops side effects, not just navigation links."""
 import asyncio
 import os
+import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -84,9 +85,10 @@ def test_chat_and_old_commands_cannot_write_in_restricted_mode(monkeypatch):
     monkeypatch.setattr(bot, "db", database)
 
     async def run():
-        # Deliberately featureless inputs: the mode must return before reading
-        # any message, downloading attachments, or writing tracking data.
-        await bot.on_message(object())
+        # Unrelated chat must not download attachments or write tracking data.
+        await bot.on_message(SimpleNamespace(
+            author=SimpleNamespace(bot=False), content="protein 100",
+        ))
         await bot.on_message_edit(object(), object())
         interaction = SimpleNamespace(
             type=None, data={"name": "calories"}, response=AsyncMock(),
@@ -111,7 +113,7 @@ def test_command_sync_removes_disabled_commands(monkeypatch):
     async def callback(interaction):
         pass
 
-    for name in ("hevy", "strava_status", "ha_status", "ha_graph", "calories", "protein", "coach"):
+    for name in ("hevy", "strava_status", "ha_status", "ha_graph", "bodyweight", "bodyweight_goal", "calories", "protein", "coach"):
         tree.add_command(app_commands.Command(name=name, description=name, callback=callback))
     monkeypatch.setattr(bot, "bot", SimpleNamespace(tree=tree))
     monkeypatch.setattr(bot, "INTEGRATIONS_ONLY", True)
@@ -120,7 +122,7 @@ def test_command_sync_removes_disabled_commands(monkeypatch):
     monkeypatch.setattr(tree, "sync", AsyncMock(return_value=[]))
     monkeypatch.setattr(bot, "db", MagicMock())
     asyncio.run(bot._sync_commands(force=True))
-    assert {c.name for c in tree.get_commands()} == {"hevy", "strava_status", "ha_status", "ha_graph"}
+    assert {c.name for c in tree.get_commands()} == {"hevy", "strava_status", "ha_status", "ha_graph", "bodyweight", "bodyweight_goal"}
     tree.sync.assert_awaited_once()
 
 
@@ -135,3 +137,52 @@ def test_restricted_undo_routes_only_to_scale_handler(monkeypatch):
     asyncio.run(bot.on_raw_reaction_add(payload))
     scale.assert_awaited_once_with(payload)
     nutrition.assert_not_awaited()
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("bw 63", 63), ("BW 63.5kg", 63.5), ("body weight: 64", 64),
+    ("bw 0", None), ("bw 1500", None), ("protein 100", None),
+    ("500c", None), ("bench 60kg", None), ("hello bw 63", None),
+])
+def test_restricted_manual_weight_logs_only_explicit_weighins(
+    monkeypatch, tmp_path, content, expected,
+):
+    from app import bot
+    database = Database(tmp_path / "manual.sqlite3")
+    monkeypatch.setattr(bot, "db", database)
+    monkeypatch.setattr(bot, "INTEGRATIONS_ONLY", True)
+    monkeypatch.setattr(bot, "MAX_WEIGHT_KG", 500)
+    monkeypatch.setattr(bot, "_updated_bodyweight_chart", AsyncMock(return_value=None))
+    monkeypatch.setattr(bot, "_hevy_push_bodyweight", AsyncMock())
+    protein = MagicMock()
+    monkeypatch.setattr(database, "_apply_bodyweight_protein_link", protein)
+    message = SimpleNamespace(
+        content=content, guild=SimpleNamespace(id=1),
+        author=SimpleNamespace(id=2, bot=False, display_name="Sam"),
+        channel=SimpleNamespace(id=3), reply=AsyncMock(), add_reaction=AsyncMock(),
+    )
+    asyncio.run(bot.on_message(message))
+    row = database.get_latest_bodyweight(1, 2)
+    assert (row["weight_kg"] if row else None) == expected
+    protein.assert_not_called()
+    if expected is not None:
+        assert message.reply.call_args.args[0] == f"Recorded bodyweight **{expected:g}kg**."
+        bot._updated_bodyweight_chart.assert_awaited_once_with(2, "Sam")
+    database.close()
+
+
+@pytest.mark.parametrize("is_bot,blocked", [(True, False), (False, True)])
+def test_restricted_manual_weight_respects_author_gates(monkeypatch, is_bot, blocked):
+    from app import bot
+    database = MagicMock()
+    database.message_is_blacklisted.return_value = blocked
+    monkeypatch.setattr(bot, "db", database)
+    monkeypatch.setattr(bot, "INTEGRATIONS_ONLY", True)
+    handler = AsyncMock()
+    monkeypatch.setattr(bot, "_handle_bodyweight_message", handler)
+    message = SimpleNamespace(
+        content="bw 63", guild=SimpleNamespace(id=1),
+        author=SimpleNamespace(id=2, bot=is_bot),
+    )
+    asyncio.run(bot.on_message(message))
+    handler.assert_not_awaited()

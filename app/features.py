@@ -6,6 +6,7 @@ INTEGRATION_COMMANDS = frozenset({
     "strava_subscription", "strava_unsubscribe", "strava_refresh_maps",
     "setup_ha", "ha_link", "ha_entities", "ha_unlink", "ha_status",
     "ha_body", "ha_graph", "ha_help", "bodyweight_history", "bodyweight_graph",
+    "bodyweight", "bodyweight_goal",
 })
 
 # Operational controls remain available; disabled features retain their data

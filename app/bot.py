@@ -1610,6 +1610,7 @@ async def _handle_bodyweight_message(
             guild_id, target_id, weight_kg,
             actor_id=message.author.id,
             actor_name=_display_name(message.author),
+            update_protein_target=not INTEGRATIONS_ONLY,
         )
     except Exception:
         LOG.exception("Failed to store bodyweight for user %s", target_id)
@@ -1641,6 +1642,8 @@ async def _handle_bodyweight_message(
         "assisted pull-ups, weighted dips)."
         f"{protein_line}"
     )
+    if INTEGRATIONS_ONLY:
+        reply_text = f"Recorded bodyweight **{weight_kg:g}kg**{suffix}."
     try:
         await message.reply(
             reply_text,
@@ -4961,6 +4964,23 @@ async def _message_media(message: discord.Message) -> str | None:
 @bot.event
 async def on_message(message: discord.Message) -> None:
     if INTEGRATIONS_ONLY:
+        # Explicit self-reported weigh-ins remain available without enabling
+        # general message logging, nutrition parsing or workout tracking.
+        if message.author.bot:
+            return
+        weight = _parse_bodyweight_message(message.content)
+        if weight is None:
+            return
+        gid = _msg_guild_id(message)
+        if not gid:
+            await message.reply(
+                "I couldn't log that — we don't share a server. "
+                "Try in a server I'm in.", mention_author=False,
+            )
+            return
+        if db.message_is_blacklisted(gid, message.author.id):
+            return
+        await _handle_bodyweight_message(message, message.author, weight)
         return
     # Message logging for the web dashboard. Logs every author (including bots,
     # so the bot's own announcements show up, and blacklisted users — blacklist
@@ -6622,6 +6642,7 @@ async def bodyweight_cmd(
         guild_id, target.id, weight_kg,
         actor_id=interaction.user.id,
         actor_name=_display_name(interaction.user),
+        update_protein_target=not INTEGRATIONS_ONLY,
     )
     await _hevy_push_bodyweight(target.id, weight_kg)
     suffix = _target_suffix(interaction.user, target)
@@ -6641,6 +6662,8 @@ async def bodyweight_cmd(
         "pull-ups, weighted dips)."
         f"{protein_line}"
     )
+    if INTEGRATIONS_ONLY:
+        reply_text = f"Recorded bodyweight **{weight_kg:g}kg**{suffix}."
     try:
         await interaction.followup.send(reply_text, **attachment)
     except discord.HTTPException as exc:
@@ -8368,6 +8391,9 @@ async def help_cmd(interaction: discord.Interaction) -> None:
             "Use `/hevy` to link and sync workouts, and `/strava_link`, "
             "`/strava_status` or `/strava_latest` for Strava.\n"
             "Use `/ha_help`, `/ha_status`, `/ha_body` and `/ha_graph` for your scale.\n"
+            "Type `bw 63` or `bw 63.5kg` to log your weight in kilograms, "
+            "or use `/bodyweight`. View `/bodyweight_history`, "
+            "`/bodyweight_graph` or set `/bodyweight_goal`.\n"
             "Use `/server` to select your server in DMs.", ephemeral=True,
         )
         return
