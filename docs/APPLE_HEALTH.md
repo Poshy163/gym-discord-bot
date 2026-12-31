@@ -24,8 +24,10 @@ see [Apple's Health guide](https://support.apple.com/guide/iphone/iph5ede58c3d/i
 3. Leave the page open while it reads the archive. Review the dates,
    activities and sources. New workouts start selected. **Select all**
    applies across pages. Clear it to pick individual workouts.
-4. Choose **Import selected**. The saved results appear under **Apple
-   Health workouts**. Your latest sessions also appear on Overview.
+4. Choose **Import selected**. Find the saved results under **Workout
+   history**. Choose **Apple Health** in the source filter to see every
+   imported workout, including ones shared with another source.
+   Your latest sessions also appear on Overview.
 
 ## Privacy and repeats
 
@@ -37,8 +39,16 @@ Health records. Apple workouts stay out of Discord and Hevy.
 
 Repeat the export and import to add later workouts. Matching Apple Health
 workouts with the same start and end times to the second are skipped.
-Existing records are preserved. Hevy, Strava and manual logs are separate.
-If a workout is already in another log, deselect it in the preview.
+Existing records are preserved. Training and Overview show a single entry
+for matching recordings. Choose **Multiple sources** to review matches.
+Each source filter includes its matches, so the counts can overlap.
+
+The journal compares start times within one second. A Hevy match needs
+Hevy attribution or a strength workout. For Strava the activity and
+duration must agree, allowing for generic workout labels and pauses.
+Conflicting distances or ambiguous pairings keep records separate.
+A cardio log joins a Strava workout only through an existing link.
+Its edit and delete controls still apply to the local log.
 
 If a browser cannot read the ZIP, extract it on a trusted device and
 choose `export.xml`. A large file can take a while to process. Cancel

@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -63,10 +64,11 @@ def test_only_manual_sync_fetches_and_only_safe_summary_fields_are_saved(gym):
     assert state["linked"] and state["last_synced_at"]
     assert state["workouts"] == [{
         "title": "Morning run", "activity": "Run", "started_at": "2026-03-01T10:00:00Z",
-        "duration_s": 1500, "distance_m": 5012.3,
+        "duration_s": 1500, "elapsed_time_s": 1600, "distance_m": 5012.3,
     }]
     assert not personal_strava.status(db, OWNER + 1)["workouts"]
     saved = db.meta_get(personal_strava._key(OWNER))
+    assert json.loads(saved)["workouts"][0]["strava_activity_id"] == "555"
     for private in ("sensitive-route", "Personal notes", "secret", "heartrate", "Athlete name"):
         assert private not in saved
     strava_client.requests.get.assert_called_once()
@@ -86,19 +88,114 @@ def test_only_manual_sync_fetches_and_only_safe_summary_fields_are_saved(gym):
     assert not personal_strava.status(db, OWNER)["workouts"]
 
 
+def _session(db, activity_id, *, owner=OWNER, name="Park", when=None, distance=None):
+    return db.cardio_session_add(
+        owner, [{"activity": "Run", "minutes": 15, "level": None,
+                 "incline_degrees": None, "speed": None}], "Easy",
+        logged_at=when, strava_activity_id=activity_id, strava_name=name, strava_sport_type="Run",
+        strava_distance_m=distance, strava_moving_time_s=900,
+        strava_url="https://example.test/private", strava_average_heartrate=150,
+    )
+
+
 def test_existing_cardio_summaries_do_not_expose_link_details(gym):
     db, settings = gym
     _link(db, settings)
-    db.cardio_session_add(
-        OWNER, [{"activity": "Run", "minutes": 15, "level": None,
-                 "incline_degrees": None, "speed": None}], "Easy",
-        strava_activity_id=444, strava_name="Park", strava_sport_type="Run",
-        strava_url="https://example.test/private", strava_average_heartrate=150,
-    )
+    session_id = _session(db, 444)
     state = personal_strava.status(db, OWNER)
     assert not state["last_synced_at"] and state["workouts"][0]["title"] == "Park"
+    assert state["workouts"][0]["cardio_session_id"] == session_id
+    assert state["workouts"][0]["distance_m"] is None
     assert "private" not in json.dumps(state) and "heartrate" not in json.dumps(state)
     strava_client.requests.get.assert_not_called()
+
+
+def test_refresh_keeps_all_local_links_and_matches_only_exact_ids(gym):
+    db, settings = gym
+    _link(db, settings)
+    start = datetime(2026, 3, 1, 10, tzinfo=UTC)
+    for day in range(1, 103):
+        _session(db, day, when=start - timedelta(days=day), name=f"Run {day}")
+    matched = _session(db, 555, name="Old title", when=start - timedelta(minutes=1))
+    different = _session(db, 556, name="Morning run", when=start, distance=0)
+    _session(db, 555, owner=OWNER + 1, name="Other owner", when=start)
+    _session(db, None, name="Manual", when=start)
+    assert asyncio.run(personal_strava.sync(db, settings, OWNER)) == 1
+    state = personal_strava.status(db, OWNER)
+    workouts = state["workouts"]
+    assert len(workouts) == 104 and state["last_synced_at"]
+    assert workouts[0]["cardio_session_id"] == matched
+    assert workouts[0]["title"] == "Morning run" and workouts[0]["distance_m"] == 5012.3
+    assert workouts[1]["cardio_session_id"] == different and workouts[1]["distance_m"] == 0
+    assert workouts[2]["distance_m"] is None
+    assert workouts[-1]["title"] == "Run 102"
+    assert "strava_activity_id" not in json.dumps(state)
+    assert db.cardio_session_unlink_strava(OWNER, 555)
+    assert "cardio_session_id" not in personal_strava.status(db, OWNER)["workouts"][0]
+    strava_client.requests.get.assert_called_once()
+
+
+def test_legacy_cache_and_large_integer_string_ids(gym):
+    db, settings = gym
+    _link(db, settings)
+    activity_id = 2**53 + 1
+    first = _session(db, activity_id, distance=500)
+    second = _session(db, activity_id - 1, distance=900)
+    summary = {"activity": "Run", "started_at": "2026-03-01T10:00:00Z",
+               "duration_s": 900, "distance_m": 0}
+    db.meta_set(personal_strava._key(OWNER), json.dumps({
+        "linked_at": db.get_strava_account(OWNER)["linked_at"],
+        "last_synced_at": "2026-03-02T00:00:00Z",
+        "workouts": [
+            {**summary, "title": "First", "strava_activity_id": activity_id},
+            {**summary, "title": "Repeat", "strava_activity_id": str(activity_id)},
+            {**summary, "title": "Second", "strava_activity_id": str(activity_id - 1),
+             "distance_m": None},
+            {**summary, "title": "Legacy"},
+            {**summary, "title": "Also legacy"},
+        ],
+    }))
+    state = personal_strava.status(db, OWNER)
+    assert [(w["title"], w.get("cardio_session_id")) for w in state["workouts"]] == [
+        ("First", first), ("Second", second), ("Legacy", None), ("Also legacy", None),
+    ]
+    assert [w["distance_m"] for w in state["workouts"][:2]] == [0, 900]
+    assert "strava_activity_id" not in json.dumps(state)
+    strava_client.requests.get.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (401, None, "access token (401)"),
+    (429, None, "request limit was reached (429)"),
+    (403, None, "denied access to workouts (403)"),
+    (403, {"errors": [{"resource": "Athlete", "field": "Status", "code": "Inactive"}]},
+     "denied access to workouts (403)"),
+    (403, {"message": "secret", "errors": [
+        {"resource": "Application", "field": "Status", "code": "Inactive", "extra": "secret"},
+    ]}, "API application is inactive (403)"),
+])
+def test_read_errors_are_actionable_without_exposing_details_or_losing_cache(
+    gym, status, body, expected,
+):
+    db, settings = gym
+    _link(db, settings)
+    asyncio.run(personal_strava.sync(db, settings, OWNER))
+    prior = personal_strava.status(db, OWNER)
+    reply = strava_client.requests.get.return_value
+    reply.status_code = status
+    reply.raise_for_status.side_effect = strava_client.requests.HTTPError(
+        "secret request URL", response=reply,
+    )
+    if body is None:
+        reply.json.side_effect = ValueError("secret response")
+    else:
+        reply.json.return_value = body
+    with pytest.raises(ValueError) as error:
+        asyncio.run(personal_strava.sync(db, settings, OWNER))
+    assert expected in str(error.value)
+    assert "secret" not in str(error.value)
+    assert personal_strava.status(db, OWNER) == prior
+    strava_client.requests.post.assert_not_called()
 
 
 def test_refresh_rotates_encrypted_tokens_even_on_failure_and_keeps_cache(gym, monkeypatch):

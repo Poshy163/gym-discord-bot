@@ -27,5 +27,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Test Apple Health file handling
-        run: node --test --test-timeout=30000 tests/apple-*.test.mjs
+      - name: Test Apple Health imports and workout history
+        run: node --test --test-timeout=30000 tests/*.test.mjs

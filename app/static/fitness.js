@@ -1,5 +1,5 @@
 import {
-    esc, date, dateTime, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
+    esc, date, dateTime, duration, fmt, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
 } from './ui.js';
 import {importApple} from './apple-import.js';
 
@@ -165,49 +165,115 @@ async function syncStrava(btn) {
     }
 }
 
-function linkedWorkouts(view, data) {
-    const {hevy, apple, strava} = data;
-    const section = (name, lastSync, button = '') => {
-        const panel = document.createElement('section');
-        panel.className = 'panel stack';
-        panel.innerHTML = `<div class="row"><h2>${name} workouts</h2>${button}</div>
-            ${lastSync ? `<span class="muted">Last sync ${esc(dateTime(lastSync))}</span>` : ''}
-            <div data-workouts></div>`;
-        view.append(panel);
-        return panel.querySelector('[data-workouts]');
-    };
-    const when = row => row.started_at ? esc(dateTime(row.started_at)) : '—';
-    const metrics = row => [
-        row.duration_s ? amount(row.duration_s / 60, 'min') : '—',
-        row.distance_m ? amount(row.distance_m / 1000, 'km') : '—',
-    ];
-    if (hevy?.linked || hevy?.workouts?.length) {
-        table(section('Hevy', hevy.last_synced_at), ['When', 'Workout', 'Lifts'], hevy.workouts ?? [],
-            row => [when(row), esc(row.title || 'Workout'), number(row.lifts_linked)],
-            'No workouts imported yet.');
+const sourceLabels = {apple: 'Apple Health', hevy: 'Hevy', strava: 'Strava', cardio: 'Cardio log'};
+
+// Both views use the same groups. The original arrays remain available to
+// the import preview, lift history and cardio editor.
+export function workoutHistory(data) {
+    return data.workout_groups.map(ref => {
+        const apple = data.apple[ref.apple], hevy = data.hevy.workouts[ref.hevy];
+        const strava = data.strava.workouts[ref.strava], cardio = data.cardio[ref.cardio];
+        const start = apple?.started_at || hevy?.started_at || strava?.started_at || cardio?.logged_at;
+        const source = Object.keys(ref).map(key => sourceLabels[key]).join(' · ');
+        const name = hevy?.title || strava?.title || apple?.activity || cardio?.program_name ||
+            cardio?.activity || 'Workout';
+        const details = [...new Set([apple?.activity || strava?.activity, strava?.title, apple?.source_name]
+            .filter(s => s && s !== name && s !== 'Workout' && !Object.keys(ref).some(k =>
+                sourceLabels[k].toLowerCase() === s.toLowerCase())))];
+        if (hevy) details.push(hevy.lifts_linked + (hevy.lifts_linked === 1 ? ' lift' : ' lifts'));
+        return {ref, start, source, name, details, apple, hevy, strava, cardio};
+    }).sort((a, b) => (Date.parse(b.start) || 0) - (Date.parse(a.start) || 0));
+}
+
+function workoutRow({ref, start, name, source, details, apple, strava, cardio}) {
+    const seconds = apple?.duration_s ?? (strava?.duration_s || (cardio ? cardio.minutes * 60 : null));
+    const distance = apple?.distance_m ?? strava?.distance_m;
+    const metric = (label, value) => `<div><small>${label}</small>${value}</div>`;
+    const time = fmt(start, {hour:'numeric', minute:'2-digit', second:'2-digit'});
+    const log = cardio ? `<div class="row workout-log">
+        <small>${esc(segments(cardio))} · ${esc(difficulty[cardio.difficulty] ?? cardio.difficulty)}</small>
+        ${controls('cardio', ref.cardio, cardio.activity, !cardio.multi)}</div>` : '';
+    return `<li class="workout">
+        <div class="workout-time">${esc(date(start))}<small>${esc(time)}</small></div>
+        <div class="workout-name"><strong>${esc(name)}</strong>
+            ${details.length ? `<small>${esc(details.join(' · '))}</small>` : ''}
+            <small class="accent">${esc(source)}</small></div>
+        <div class="workout-stats">
+            ${metric('Duration', duration(seconds))}
+            ${metric('Distance', distance == null ? '—' : distance < 1000 ? amount(distance, 'm') : amount(distance / 1000, 'km'))}
+            ${metric('Active energy', amount(apple?.active_kcal, 'kcal'))}
+            ${metric('Avg heart rate', amount(apple?.avg_heart_rate, 'bpm'))}
+        </div>${log}</li>`;
+}
+
+function linkedWorkouts(panel, data) {
+    const all = workoutHistory(data);
+    const sync = [['Hevy', data.hevy], ['Strava', data.strava]]
+        .filter(([, account]) => account.last_synced_at)
+        .map(([label, account]) => label + ' synced ' + dateTime(account.last_synced_at));
+    const sources = Object.entries(sourceLabels).map(([key, label]) => {
+        const count = all.filter(row => key in row.ref).length;
+        return count ? `<option value="${key}">${label} (${count})</option>` : '';
+    }).join('');
+    const matched = all.filter(row => Object.keys(row.ref).length > 1).length;
+    panel.innerHTML = `<div class="row">
+        <div class="actions"><h2>Workout history</h2><span class="tag" data-total aria-live="polite"></span></div>
+        ${data.strava.linked ? button('sync', 'Sync Strava', 'refresh') : ''}
+        </div>
+        <div class="actions workout-filter">
+            <input type="search" placeholder="Search workouts, dates or devices" aria-label="Search workouts">
+            <select aria-label="Filter by source"><option value="">All sources</option>${sources}
+            ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}</select>
+        </div>
+        <div data-results></div>
+        <div class="row" data-nav><button type="button" data-newer>Newer</button>
+            <select aria-label="Workout page"></select>
+            <button type="button" data-older>Older</button></div>
+        ${sync.length ? `<small>${esc(sync.join(' · '))}</small>` : ''}`;
+    const find = selector => panel.querySelector(selector);
+    const source = find('.workout-filter select'), search = find('input');
+    const newer = find('[data-newer]'), older = find('[data-older]'), pages = find('[data-nav] select');
+    const size = 12;
+    let results, page;
+    function render(next) {
+        page = next;
+        pages.value = String(page);
+        newer.disabled = page === 0;
+        older.disabled = (page + 1) * size >= results.length;
+        find('[data-results]').innerHTML = results.length ?
+            `<ul class="workouts">${results.slice(page * size, (page + 1) * size).map(workoutRow).join('')}</ul>` :
+            `<p class="muted">${all.length ? 'No workouts match these filters.' : 'Import Apple Health or log a workout to get started.'}</p>`;
     }
-    if (strava?.linked) {
-        table(section('Strava', strava.last_synced_at, button('sync', 'Sync Strava')),
-            ['When', 'Workout', 'Activity', 'Duration', 'Distance'], strava.workouts,
-            row => [when(row), esc(row.title), esc(row.activity), ...metrics(row)],
-            'Sync Strava to see your last 90 days of workouts.');
+    function filter() {
+        const query = search.value.toLowerCase().trim();
+        results = all.filter(w => {
+            if (source.value === 'matched' ? Object.keys(w.ref).length < 2 :
+                source.value && !(source.value in w.ref)) return false;
+            return !query || [w.name, ...w.details, w.source, date(w.start), w.cardio?.activity]
+                .join(' ').toLowerCase().includes(query);
+        });
+        const count = results.length;
+        find('[data-total]').textContent = number(count) + (count === 1 ? ' workout' : ' workouts');
+        const total = Math.ceil(count / size);
+        find('[data-nav]').hidden = total <= 1;
+        pages.innerHTML = Array.from({length: total}, (_, i) =>
+            `<option value="${i}">${i + 1} of ${total}</option>`).join('');
+        render(0);
     }
-    if (apple?.length) {
-        const target = section('Apple Health', null, button('apple', 'Import again'));
-        target.closest('section').id = 'apple-workouts';
-        table(target,
-            ['When', 'Activity', 'Duration', 'Distance', 'Active energy', 'Avg heart rate'],
-            apple, row => [when(row), esc(row.activity) + (row.source_name ? `<small>${esc(row.source_name)}</small>` : ''), ...metrics(row),
-                amount(row.active_kcal, 'kcal'), amount(row.avg_heart_rate, 'bpm')]);
-    }
+    search.oninput = source.onchange = filter;
+    older.onclick = () => render(page + 1);
+    newer.onclick = () => render(page - 1);
+    pages.onchange = () => render(Number(pages.value));
+    filter();
 }
 
 function training(view, data) {
-    const {lifts, bests, goals, cardio, programs, stats} = data;
+    const {lifts, bests, goals, programs, stats} = data;
     view.innerHTML = `<div class="row"><h1>Training</h1>
         <div class="actions">${button('apple', 'Import Apple Health', 'upload')}
         ${button('cardio', 'Log cardio', 'heart')}
         ${button('lift', 'Log lift', 'plus', '', 'primary')}</div></div>
+        <section class="panel stack" id="apple-workouts"></section>
         <div class="grid">
             <section class="panel stack">
                 <div class="row"><h2>Personal bests</h2><span class="tag">${stats.exercises} exercises</span></div>
@@ -235,15 +301,12 @@ function training(view, data) {
         </section>
         <section class="panel stack">
             <div class="row"><h2>Cardio programs</h2>${button('program', 'New program', 'plus')}</div>
+            ${stats.cardio_sessions ? `<small>${amount(stats.cardio_minutes, 'min')} logged · Filter workout history by Cardio log to review sessions.</small>` : ''}
             ${programs.map((item, i) => `<div class="row"><div><strong>${esc(item.name)}</strong>
                 <div class="muted">${esc(segments(item))} · ${esc(item.pace)} pace</div></div>
                 <div class="actions">${button('program-log', 'Log session', 'heart', i)}
                     ${controls('program', i, item.name)}</div></div>`
             ).join('') || '<p class="muted">Save a routine that adapts to your effort after each session.</p>'}
-        </section>
-        <section class="panel stack">
-            <div class="row"><h2>Cardio history</h2><span class="tag">${amount(stats.cardio_minutes, 'min')}</span></div>
-            <div data-cardio></div>
         </section>`;
 
     const best = view.querySelector('[data-best]');
@@ -271,14 +334,7 @@ function training(view, data) {
                         controls('lift', row.id, row.equipment)], 'No lifts logged.');
     };
     filter.onchange();
-    table(view.querySelector('[data-cardio]'), ['Activity', 'Duration', ''], cardio,
-        (row, i) => [
-            `<div style="white-space:normal">${esc(row.multi ? segments(row) : row.activity)}</div>
-             <small>${esc(dateTime(row.logged_at))}</small>`,
-            `${amount(row.minutes, 'min')}<small>${esc(difficulty[row.difficulty] ?? row.difficulty)}</small>`,
-            controls('cardio', i, row.activity, !row.multi),
-        ], 'No cardio sessions logged.');
-    linkedWorkouts(view, data);
+    linkedWorkouts(view.querySelector('#apple-workouts'), data);
 }
 
 function mealForm(item) {

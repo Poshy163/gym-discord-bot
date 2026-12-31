@@ -84,6 +84,7 @@ def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):
             assert not data["weights"] and not data["hevy"]["workouts"]
             assert db.apple_health_count(OTHER) == 0
             assert len(data["apple"]) == 1
+            assert data["workout_groups"] == [{"apple": 0}]
             row = data["apple"][0]
             assert row["duration_s"] == 2100 and row["distance_m"] == 5250
             assert row["avg_heart_rate"] == 139 and row["source_name"] == "Apple Watch"

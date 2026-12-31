@@ -1,5 +1,5 @@
 import {esc, icon, date, dateTime, fmt, localInput, request, configure, toast, dialog, confirmDelete, mutate} from './ui.js';
-import {renderFitness} from './fitness.js';
+import {renderFitness, workoutHistory} from './fitness.js';
 
 const $ = s => document.querySelector(s);
 const view = $('#view');
@@ -171,11 +171,8 @@ function nutrients() {
 }
 function activity() {
   const list = [
-    ...data.hevy.workouts.map(w=>[w.started_at,w.title || 'Hevy workout','Hevy','dumbbell']),
-    ...data.apple.map(w=>[w.started_at,w.activity,'Apple Health','heart']),
-    ...data.cardio.map(w=>[w.logged_at,w.activity,w.minutes+' min','heart']),
+    ...workoutHistory(data).map(w=>[w.start,w.name,w.source,w.hevy?'dumbbell':'heart']),
     ...data.lifts.filter(w=>!w.hevy).map(w=>[w.logged_at,w.equipment,w.weight_kg+' kg','dumbbell']),
-    ...data.strava.workouts.map(w=>[w.started_at,w.title,'Strava','heart'])
   ].sort((a,b)=>new Date(b[0])-new Date(a[0])).slice(0,4);
   return `<section class="panel"><div class="row"><h2>Recent training</h2><a href="/training" class="link">Training ${icon('chevron')}</a></div>
     ${list.map(([t,title,source,symbol])=>`<div class="row list-item"><div class="actions">${mark(symbol,'var(--blue)')}<div><b>${esc(title)}</b><small>${date(t)}</small></div></div><span class="muted">${esc(source)}</span></div>`).join('') || '<div class="empty">Your latest workouts will appear here.</div>'}</section>`;

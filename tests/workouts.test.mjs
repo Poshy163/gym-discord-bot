@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {workoutHistory} from '../app/static/fitness.js';
+import {duration} from '../app/static/ui.js';
+
+test('show short workouts in seconds and do not round partial minutes away', () => {
+    assert.equal(duration(null), '—');
+    assert.equal(duration(0), '0s');
+    assert.equal(duration(8), '8s');
+    assert.equal(duration(60), '1m');
+    assert.equal(duration(3600), '1h');
+    assert.equal(duration(3623), '1h 23s');
+    assert.equal(duration(3691), '1h 1m 31s');
+});
+
+test('history retains original metrics, source labels and editable cardio indices', () => {
+    const data = {
+        apple: [
+            {activity:'Running', source_name:'Watch', started_at:'2025-05-01T12:00:00Z', distance_m:5040},
+            {activity:'Strength', source_name:'Hevy', started_at:'2025-05-02T12:00:00Z'},
+        ],
+        hevy:{workouts:[{title:'Upper body', lifts_linked:5}]},
+        strava:{workouts:[{title:'Park run', activity:'Run', distance_m:0}]},
+        cardio:[{activity:'Bike', logged_at:'2025-05-01T05:00:00Z'}, {activity:'Run'}],
+        workout_groups:[{apple:0, strava:0, cardio:1}, {apple:1, hevy:0}, {cardio:0}],
+    };
+    const history = workoutHistory(data);
+    assert.deepEqual(history.map(w => w.name), ['Upper body','Park run','Bike']);
+    assert.deepEqual(history[0].details, ['Strength','5 lifts']);
+    assert.equal(history[0].source, 'Apple Health · Hevy');
+    assert.equal(history[1].source, 'Apple Health · Strava · Cardio log');
+    assert.deepEqual(history[1].details, ['Running','Watch']);
+    assert.equal(history[1].apple.distance_m, 5040);
+    assert.equal(history[1].cardio, data.cardio[1]);
+    assert.equal(history[1].ref.cardio, 1);
+    assert.equal(history[2].ref.cardio, 0);
+});

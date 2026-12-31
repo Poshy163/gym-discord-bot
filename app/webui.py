@@ -15,7 +15,7 @@ from urllib.parse import quote
 from aiohttp import web
 from yarl import URL
 
-from . import personal, personal_apple, personal_strava, targets
+from . import personal, personal_apple, personal_strava, personal_workouts, targets
 from .personal_scale import PersonalScale
 
 LOG = logging.getLogger("gymbot.webui")
@@ -535,6 +535,7 @@ def build_app(
         data = personal.summary(db, uid, _display_tz())
         data["scale"] = scale.status()
         data["strava"] = personal_strava.status(db, uid)
+        data["workout_groups"] = personal_workouts.groups(data)
         data["worker"] = supervisor.status()["state"] if supervisor else "not_configured"
         return web.json_response(data)
 

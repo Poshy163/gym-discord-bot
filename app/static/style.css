@@ -144,6 +144,28 @@ dialog .actions:last-child{justify-content:end}
 .apple-preview input[type=checkbox]{flex:none}
 .apple-preview small,#apple-workouts small{display:block}
 #apple-workouts{scroll-margin-top:24px}
+.workout-filter input{flex:1 1 230px}
+.workout-filter select,#apple-workouts [data-nav] select{width:auto;max-width:100%}
+.workouts{margin:0;padding:0;list-style:none}
+.workout{display:grid;grid-template-columns:105px minmax(150px,1fr) minmax(410px,1.7fr);
+  gap:10px 20px;align-items:center;padding:15px 0;border-top:1px solid var(--line);font-size:.94rem}
+.workout-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;text-align:right}
+.workout-stats small{font-size:.79rem;margin-bottom:3px}
+.workout-log{grid-column:1/-1}
+.workout-log small{flex:1 1 180px}
+#apple-workouts button:disabled{cursor:default;opacity:.5}
+@media(max-width:1050px){
+  .workout{grid-template-columns:1fr auto}
+  .workout-time{grid-column:2;grid-row:1;text-align:right}
+  .workout-stats{grid-column:1/-1;text-align:left}
+}
+@media(max-width:540px){
+  .workout{gap:12px}
+  .workout-stats{grid-template-columns:1fr 1fr;gap:7px 12px}
+  .workout-filter select{width:100%}
+  #apple-workouts [data-nav]{gap:5px}
+  #apple-workouts [data-nav] select{padding-inline:6px}
+}
 input[type=file]::file-selector-button{border:none;border-radius:5px;background:var(--wash);color:var(--accent);padding:6px 9px;cursor:pointer;margin-right:10px}
 #toast{position:fixed;z-index:10;bottom:24px;right:25px;max-width:calc(100% - 50px);padding:13px 18px;background:var(--text);color:var(--bg);border-radius:10px;font-size:.92rem;box-shadow:0 4px 30px #0004}
 #toast:empty,[hidden]{display:none!important}

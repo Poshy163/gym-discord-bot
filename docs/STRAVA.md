@@ -16,17 +16,21 @@ selected profile. New Strava authorizations are unavailable in this version.
    latest **100 activities in the last 90 days**. Normal page loads read
    local data and make no Strava request.
 
-Before your first refresh, you may see workouts already attached to your
-local cardio sessions. A successful refresh replaces the Strava snapshot
-with the latest results. It leaves those original cardio logs intact.
+**Training → Workout history** includes sessions already attached to your
+local cardio logs. A successful refresh replaces the recent Strava snapshot.
+Linked cardio sessions stay visible even after they leave that window.
+The journal matches them by Strava activity ID. Older snapshots without
+IDs can show an extra entry until a successful refresh.
 If a refresh fails, you can still view the previous snapshot and its last
 successful sync time.
 
 ## Privacy
 
-The snapshot stores the workout title, activity type, start time, duration
-and distance in SQLite. It uses moving time when available and falls back
-to elapsed time. Private workouts can appear in your personal dashboard
+The snapshot stores the activity ID, title, activity type, start time,
+moving and elapsed times, and distance in SQLite. It displays moving time
+when available and falls back to elapsed time. A matched Apple Health
+summary supplies its own duration and distance where available.
+Private workouts can appear in your personal dashboard
 only if your existing authorization permits them. The app requests no
 additional permissions. Routes, coordinates, photos, descriptions and
 heart rate are excluded from the snapshot.

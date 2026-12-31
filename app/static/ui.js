@@ -37,6 +37,12 @@ export function fmt(value, options) {
 }
 export const date = iso => fmt(iso, {day:'numeric',month:'short',year:'numeric'});
 export const dateTime = iso => fmt(iso, {day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit'});
+export function duration(seconds) {
+  if (seconds == null) return '—';
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
+  return [h && h + 'h', m && m + 'm', (s % 60 || !s) && s % 60 + 's'].filter(Boolean).join(' ');
+}
 export function localInput(iso) {
   const parts = new Intl.DateTimeFormat('sv-SE',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
   return parts.format(new Date(iso || Date.now())).replace(' ','T');

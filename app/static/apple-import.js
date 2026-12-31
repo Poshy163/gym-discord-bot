@@ -1,4 +1,4 @@
-import {dateTime, dialog, esc, reload, request, toast} from './ui.js';
+import {dateTime, dialog, duration, esc, reload, request, toast} from './ui.js';
 
 const second = iso => Math.floor(Date.parse(iso) / 1000);
 const key = row => second(row.started_at) + '/' + second(row.ended_at);
@@ -55,10 +55,9 @@ export function importApple(saved) {
     function render() {
         list.scrollTop = 0;
         list.innerHTML = rows.slice(page*size, (page+1)*size).map(row => {
-            const duration = Math.round(row.duration_s / 60) + ' min';
-            const distance = row.distance_m ? ' · ' + (row.distance_m/1000).toFixed(2) + ' km' : '';
+            const distance = row.distance_m != null ? ' · ' + (row.distance_m/1000).toFixed(2) + ' km' : '';
             return `<label class="list-item"><input type="checkbox" ${chosen.has(row) ? 'checked' : ''}>
-                <span><b>${esc(row.activity)}</b> · ${duration}${distance}
+                <span><b>${esc(row.activity)}</b> · ${duration(row.duration_s)}${distance}
                 <small>${esc(dateTime(row.started_at))}${row.source_name ? ' · ' + esc(row.source_name) : ''}</small></span></label>`;
         }).join('');
         list.querySelectorAll('input').forEach((input, i) => {
