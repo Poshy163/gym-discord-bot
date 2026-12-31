@@ -104,6 +104,17 @@ without steps, heart rate or active energy when both other metrics are
 present every day and the missing type has been recorded elsewhere.
 Check the dates against the phone before assuming a sync failure. **Sync now**
 continues from the last delivered batch. Reload Health to recheck.
+
+Select **Check history** in that panel for an on-demand, read-only check
+of the signed-in profile. It lists even single days without recordings
+between the earliest and latest days for each regular metric. Sleep checks
+distinguish time asleep from nights with only in-bed or awake readings.
+Identical timestamps, intervals and values are compared across sample IDs,
+with separate counts for same-source matches and device overlap. Expand the
+date lists to investigate. Training, weight and nutrition are event logs, so
+a break between entries alone does not indicate failed delivery. These checks
+use the local journal and cannot recover records absent from the phone upload.
+
 Routes with a GPS length more than 10% above or below the reported distance
 show the difference for review. Both values remain unchanged.
 

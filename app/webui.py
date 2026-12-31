@@ -19,6 +19,7 @@ from yarl import URL
 from . import (
     personal,
     personal_apple,
+    personal_audit,
     personal_coverage,
     personal_health,
     personal_phone,
@@ -217,6 +218,7 @@ def build_app(
 
     scale = PersonalScale(db, settings, _owner)
     health_history = personal_health.DailyHistory()
+    auditing = asyncio.Lock()
     uploading = asyncio.Lock()
 
     async def poll_scale(_app):
@@ -643,6 +645,12 @@ def build_app(
     async def health_coverage(request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(personal_coverage.inventory, db, _uid(), _display_tz()))
 
+    async def health_audit(request: web.Request) -> web.Response:
+        if auditing.locked():
+            raise web.HTTPConflict(text="Another check is running.")
+        async with auditing:
+            return web.json_response(await asyncio.to_thread(personal_audit.report, db, _uid(), _display_tz()))
+
     async def health_day(request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(
             personal_health.day_detail, db, _uid(), _display_tz(),
@@ -660,7 +668,7 @@ def build_app(
         if name not in {
             "style.css", "ui.js", "fitness.js", "app.js",
             "apple-import.js", "phone.js", "routes.js", "track.js", "street-map.js",
-            "routes.css", "health.js", "health.css",
+            "routes.css", "health.js", "health.css", "audit.js",
         }:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
@@ -712,6 +720,7 @@ def build_app(
         web.get("/api/apple/routes/{rid}", route_points),
         web.get("/api/health", health_summary),
         web.get("/api/health/coverage", health_coverage),
+        web.get("/api/health/audit", health_audit, allow_head=False),
         web.get("/api/health/day", health_day),
         web.get("/api/settings", api_settings), web.post("/api/settings", api_settings_set),
         web.post("/api/settings/apply", api_settings_apply),

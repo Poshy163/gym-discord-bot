@@ -1,4 +1,5 @@
 import {importApple} from './apple-import.js';
+import {setupAudit} from './audit.js';
 import {esc, fmt, icon, request} from './ui.js';
 
 // The server has already grouped samples into journal-local calendar days.
@@ -278,11 +279,17 @@ export async function renderHealth(view, data) {
         <details class="panel health-coverage">
             <summary><span>Import coverage</span><span data-gap-count aria-live="polite"></span></summary>
             <div data-gaps></div><div data-coverage></div>
+            <div class="health-audit">
+                <div class="row"><div><h3>Journal check</h3><small>Find gaps and possible duplicates across your history.</small></div>
+                    <button data-run-audit>Check history</button></div>
+                <div data-audit-result></div>
+            </div>
         </details>
         <div class="stack health-page"><div class="panel empty" role="status">Opening daily readings…
             <small>The first calculation after a restart can take a minute or two for large histories.</small></div></div>`;
     view.querySelector('[data-import]').onclick = () => importApple();
     const inventory = view.querySelector('.health-coverage');
+    setupAudit(view);
     inventory.ontoggle = async () => {
         if (!inventory.open) return;
         const box = inventory.querySelector('[data-coverage]');

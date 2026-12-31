@@ -67,7 +67,8 @@ def test_phone_upload_is_write_only_idempotent_and_revocable(tmp_path):
                 assert (await client.post(UPLOAD, json=PROBE, headers=header)).status == 200
                 assert not db.apple_health_count(personal.LOCAL)
                 assert personal_phone.status(db, personal.LOCAL)["tested_at"]
-                for path in ("/api/me", SETTINGS, "/api/health", "/api/health/day", "/api/health/coverage"):
+                for path in ("/api/me", SETTINGS, "/api/health", "/api/health/day",
+                             "/api/health/coverage", "/api/health/audit"):
                     assert (await client.get(path, headers=header)).status == 401
                 for path in (SETTINGS, "/api/apple/import", "/api/log"):
                     assert (await client.post(path, headers=header, json=EXPORT)).status == 401
@@ -97,6 +98,12 @@ def test_phone_upload_is_write_only_idempotent_and_revocable(tmp_path):
                 coverage = await (await client.get("/api/health/coverage")).json()
                 assert coverage["samples"] == coverage["routes"] == coverage["workout_ids"] == 1
                 assert len(coverage["series"]) == 9
+                reply = await client.get("/api/health/audit?user_id=999")
+                assert reply.headers["Cache-Control"] == "no-store"
+                report = await reply.json()
+                assert report["samples"] == 1 and not report["duplicate_ids"]
+                assert report["logs"] and "Example Watch" not in str(report)
+                assert "442c7248" not in str(report) and "25.01" not in str(report)
                 day = await (await client.get("/api/health/day?date=2025-01-01&page=1")).json()
                 assert day["items"][0]["value"] == 1234
                 assert (await client.get("/api/health/day?date=invalid")).status == 400
@@ -166,7 +173,7 @@ def test_tunnel_serves_only_the_authenticated_upload():
                 header = await _key(journal)
                 assert (await (await journal.get(SETTINGS)).json())["url"] == "https://sync.example.org" + UPLOAD
                 for path in ("/", "/login", "/setup", "/settings", "/healthz", "/static/app.js",
-                             "/api/me", "/api/health", "/api/health/coverage", SETTINGS,
+                             "/api/me", "/api/health", "/api/health/coverage", "/api/health/audit", SETTINGS,
                              "/api/apple/import", "/api/apple/routes/1"):
                     assert (await tunnel.get(path, headers=header)).status == 404
                     assert (await tunnel.post(path, headers=header, json=EXPORT)).status == 404

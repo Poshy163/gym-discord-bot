@@ -8,6 +8,14 @@
 .health-gap small {display:block;margin-top:4px}
 .health-coverage td:nth-child(n+2),.health-coverage th:nth-child(n+2) {text-align:right}
 .health-coverage p {margin:12px 0 4px}
+.health-audit {border-top:1px solid var(--line);margin-top:18px;padding:16px 0 4px}
+.health-audit [data-audit-result]:not(:empty),.health-audit h3:not(.row h3) {margin-top:14px}
+.health-audit .audit-warning,.health-audit .audit-log summary {color:var(--amber)}
+.health-audit summary {color:var(--accent);font-size:.89rem;padding-block:4px}
+.health-audit details[open]>summary {margin-bottom:2px}
+.health-audit ul {max-height:200px;overflow:auto;background:var(--soft);padding:10px 28px;margin:2px 0 9px;border-radius:9px;font-size:.91rem}
+.audit-log {border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+.audit-dates {margin:10px 0 16px}
 .health-empty {min-height:310px;justify-items:center}
 .health-empty h2 {color:var(--text)}
 .health-empty p {max-width:465px}
