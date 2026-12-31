@@ -29,7 +29,10 @@ const metrics = {
     asleep: ['Unspecified sleep', 'min', 'muted'],
     awake: ['Awake', 'min', 'amber'],
     in_bed: ['In bed', 'min', 'purple'],
+    recorded_in_bed: ['In bed · recorded only', 'min', 'purple'],
 };
+const estimateNote = 'Estimates include time asleep and recorded awake time between sleep periods. They exclude gaps and time before falling asleep or after waking.';
+const bedValue = day => present(day.in_bed) ? day.in_bed : day.estimated_in_bed;
 const keys = Object.keys(metrics);
 const lines = new Set(['heart_rate', 'resting_hr', 'hrv_ms', 'weight_kg', 'min_hr', 'max_hr']);
 const numeral = (key, n) => number(n, key === 'weight_kg' ? 2 : key === 'hrv_ms' ? 1 : 0);
@@ -55,11 +58,13 @@ export function trend(days, key, end, period) {
     const points = [];
     let sum = 0, min = Infinity, max = -Infinity;
     for (const day of days) {
-        if (!present(day[key])) continue;
+        const v = key === 'in_bed' ? bedValue(day) : key === 'recorded_in_bed' ? day.in_bed : day[key];
+        if (!present(v)) continue;
         const time = Date.parse(day.date);
         if (time < start || time > last) continue;
-        const v = day[key];
-        points.push({index: (time - start) / DAY, v});
+        const point = {index: (time - start) / DAY, v};
+        if (key === 'in_bed' && !present(day.in_bed)) point.estimated = true;
+        points.push(point);
         sum += v;
         min = Math.min(v, min);
         max = Math.max(v, max);
@@ -68,10 +73,15 @@ export function trend(days, key, end, period) {
         average: points.length ? sum / points.length : null};
 }
 
-function chart(root, days, key, day, period) {
+export function chart(root, days, key, day, period) {
     const {points, start, size, min, max, average} = trend(days, key, day, period);
+    const bed = key === 'in_bed' || key === 'recorded_in_bed';
+    const last = bed && days.findLast(d => d.date <= day && present(d.in_bed));
+    const latest = last ? 'Last recorded · ' + dayLabel(last.date) : 'No in-bed recordings through ' + dayLabel(day);
     if (!points.length) {
-        root.innerHTML = '<p class="empty">No readings in this period. Try another date or metric.</p>';
+        root.innerHTML = bed ? `<p class="empty">No readings in this period.<small>${latest}</small>
+            ${key === 'recorded_in_bed' ? '<small>Choose In bed (min) to include estimates.</small>' : ''}</p>` :
+            '<p class="empty">No readings in this period. Try another date or metric.</p>';
         return;
     }
     const isLine = lines.has(key);
@@ -80,14 +90,18 @@ function chart(root, days, key, day, period) {
     const hi = isLine ? max + pad : Math.max(max * 1.08, 1);
     const y = v => (200 - 200 * (v - lo) / (hi - lo)).toFixed(2);
     const x = i => (1000 * (i + 0.5) / size).toFixed(2);
-    const values = new Map(points.map(p => [p.index, p.v]));
-    let marks = '', dots = '', previous = -2;
-    for (const {index, v} of points) {
+    const values = new Map(points.map(p => [p.index, p]));
+    const barWidth = Math.min(66, 700 / size);
+    let marks = '', dots = '', previous = -2, estimatedMarks = '', estimates = 0;
+    for (const {index, v, estimated} of points) {
         const coord = x(index) + ' ' + y(v);
         if (isLine) {
             // Preserve missing days instead of drawing through them.
             marks += (index === previous + 1 ? 'L' : 'M') + coord;
             if (size < 100 || index !== previous + 1) dots += 'M' + coord + 'h.01';
+        } else if (estimated) {
+            estimatedMarks += 'M' + coord + 'V200';
+            estimates++;
         } else {
             marks += 'M' + coord + 'V200';
             if (!v) dots += 'M' + coord + 'h.01';
@@ -103,31 +117,39 @@ function chart(root, days, key, day, period) {
     root.style.setProperty('--series', color(key));
     root.innerHTML = `<div class="row health-summary">
         <div><strong data-value></strong><small data-stamp></small></div>
-        <div><b>${esc(reading(key, average))}</b><small>Average · ${number(length)} ${length === 1 ? 'day' : 'days'}</small></div>
+        <div><b>${esc(reading(key, average))}</b><small>Average · ${number(length)} ${length === 1 ? 'day' : 'days'}</small>
+            ${bed ? `<div class="health-bed-key"><small>${number(length - estimates)} recorded</small>
+                ${key === 'in_bed' ? `<small class="is-estimate">${number(estimates)} estimated</small>` : ''}</div>` : ''}</div>
     </div>
     <div class="health-plot">
         ${[0, 1, 2, 3, 4].map(i => `<div class="health-tick" style="top:${25 * i}%"><span>${number(hi - (hi - lo) * i / 4, hi - lo < 4 ? 2 : hi - lo < 12 ? 1 : 0)}</span></div>`).join('')}
         <svg viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true" stroke="currentColor" fill="none">
             <path d="${marks}" stroke-linejoin="round" ${isLine ? 'stroke-width="2.4" vector-effect="non-scaling-stroke"' :
-                `stroke-width="${Math.min(66, 700 / size)}" opacity=".83"`}/>
+                `stroke-width="${barWidth}" opacity=".83"`}/>
+            ${estimates ? `<path class="health-bed-estimate" d="${estimatedMarks}" stroke-width="${barWidth}"/>` : ''}
             <path d="${dots}" stroke-width="5" vector-effect="non-scaling-stroke" stroke-linecap="round"/>
         </svg>
         <span class="health-guide"></span>
         <input type="range" aria-label="Inspect ${metrics[key][0]}" min="0" max="${size - 1}" step="1" value="${size - 1}">
         <div class="health-axis">${dates.map(d => `<span>${d}</span>`).join('')}</div>
-    </div>`;
+    </div>
+    ${bed ? `<small class="health-bed-note">${latest}${estimates ? '. ' + estimateNote : ''}</small>` : ''}`;
     const slider = root.querySelector('input');
     const guide = root.querySelector('.health-guide');
     function show(index) {
-        const v = values.get(index);
-        const stamp = dayLabel(start + index * DAY);
+        const point = values.get(index), v = point?.v;
+        const source = bed && point ? (point.estimated ? ' · Estimated' : ' · Recorded') : '';
+        const stamp = dayLabel(start + index * DAY) + source;
         const label = present(v) ? reading(key, v) : 'No reading';
         slider.value = index;
         slider.setAttribute('aria-valuetext', stamp + ', ' + label);
-        root.querySelector('[data-value]').textContent = label;
+        const value = root.querySelector('[data-value]');
+        value.textContent = label;
+        value.classList.toggle('is-estimate', !!point?.estimated);
         root.querySelector('[data-stamp]').textContent = stamp;
         guide.style.left = x(index) / 10 + '%';
         guide.classList.toggle('has-reading', present(v));
+        guide.classList.toggle('is-estimate', !!point?.estimated);
         if (present(v)) guide.style.setProperty('--pos', y(v) / 2 + '%');
     }
     slider.oninput = () => show(slider.valueAsNumber);
@@ -165,7 +187,9 @@ function heartAndBody(day) {
 
 export function sleepPanel(day) {
     const total = stages.reduce((sum, key) => sum + (day[key] ?? 0), 0);
-    const ranges = [...stages, 'awake', 'in_bed'];
+    const ranges = [...stages, 'awake'];
+    const bed = bedValue(day);
+    const estimated = present(bed) && !present(day.in_bed);
     return `<div class="row"><div class="actions">${mark('sleep_minutes')}<h2>Sleep</h2></div>
         <small>Wake date · ${dayLabel(day.date)}</small></div>
         <div class="health-sleep-body"><div><small>Time asleep</small><div class="stat">${esc(reading('sleep_minutes', day.sleep_minutes))}</div></div>
@@ -173,8 +197,12 @@ export function sleepPanel(day) {
             `<span style="background:${color(key)};width:${100 * day[key] / total}%"></span>`).join('')}</div>` :
             '<small>No sleep stages recorded for this date.</small>'}
         <div class="health-stages">${ranges.map(key => `<div><small>${stages.includes(key) ? `<i style="background:${color(key)}"></i>` : ''}${key === 'asleep' ? 'Unspecified' : metrics[key][0]}</small>
-        <b>${esc(reading(key, day[key]))}</b></div>`).join('')}</div>
-        </div></div>`;
+        <b>${esc(reading(key, day[key]))}</b></div>`).join('')}
+        <div><small>In bed</small><b>${esc(reading('in_bed', bed))}</b>
+            ${estimated ? '<small class="is-estimate">Estimated</small>' : present(bed) ? '<small>Recorded</small>' : ''}
+        </div></div>
+        </div></div>
+        ${estimated ? `<small class="health-bed-note">${estimateNote}</small>` : ''}`;
 }
 
 function pager(page, pages, label) {

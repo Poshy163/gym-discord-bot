@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    coverageGaps, coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
+    chart, coverageGaps, coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
 } from '../app/static/health.js';
 
 const history = [
@@ -101,6 +101,85 @@ test('sleep proportions include only time asleep and use the supplied wake date'
     const partial = sleepPanel({date: '2024-02-29', in_bed: 360});
     assert.match(partial, /No sleep stages/);
     assert.doesNotMatch(partial, /NaN|Infinity|health-bar/);
+});
+
+const nights = [
+    {date: '2024-03-01', in_bed: 480, estimated_in_bed: 415, sleep_minutes: 405},
+    {date: '2024-03-02', core: 400, sleep_minutes: 400, awake: 45},
+    {date: '2024-03-03', in_bed: null, estimated_in_bed: 420, sleep_minutes: 410, awake: 40, core: 410},
+];
+
+test('in-bed trends prefer recorded values and never fill missing days on the client', () => {
+    const mixed = trend(nights, 'in_bed', '2024-03-03', 0);
+    assert.deepEqual(mixed.points, [{index: 0, v: 480}, {index: 2, v: 420, estimated: true}]);
+    assert.equal(mixed.average, 450);
+    assert.equal(trend(nights, 'recorded_in_bed', '2024-03-03', 0).average, 480);
+    assert.equal(trend(nights, 'sleep_minutes', '2024-03-03', 0).average, 405);
+    assert.equal(trend([{...nights[0], in_bed: 0}], 'in_bed', '2024-03-01', 7).average, 0);
+    assert.equal(nights[2].in_bed, null);
+});
+
+function chartRoot() {
+    const style = {setProperty() {}};
+    const slider = {setAttribute(name, value) { this[name] = value; }};
+    const nodes = {
+        input: slider, '[data-stamp]': {}, '[data-value]': {classList: {toggle() {}}},
+        '.health-guide': {style, classList: {toggle() {}}},
+    };
+    return {slider, style, querySelector: key => nodes[key]};
+}
+
+test('the in-bed chart distinguishes both sources, including on the slider and in the average', () => {
+    const root = chartRoot();
+    chart(root, nights, 'in_bed', '2024-03-03', 0);
+    assert.match(root.innerHTML, /7h 30m.*Average · 2 days/);
+    assert.match(root.innerHTML, /1 recorded/);
+    assert.match(root.innerHTML, /1 estimated/);
+    assert.match(root.innerHTML, /health-bed-estimate/);
+    assert.match(root.innerHTML, /Last recorded · 1 Mar 2024/);
+    assert.match(root.slider['aria-valuetext'], /Estimated, 7h 0m/);
+    root.slider.valueAsNumber = 1;
+    root.slider.oninput();
+    assert.match(root.slider['aria-valuetext'], /No reading/);
+    assert.doesNotMatch(root.querySelector('[data-stamp]').textContent, /Estimated|Recorded/);
+    root.slider.valueAsNumber = 0;
+    root.slider.oninput();
+    assert.match(root.slider['aria-valuetext'], /Recorded, 8h 0m/);
+    assert.match(root.querySelector('[data-stamp]').textContent, /1 Mar 2024 · Recorded/);
+    chart(root, nights, 'recorded_in_bed', '2024-03-03', 0);
+    assert.match(root.innerHTML, /8h 0m.*Average · 1 day/);
+    assert.doesNotMatch(root.innerHTML, /health-bed-estimate|estimated/);
+    assert.match(root.slider['aria-valuetext'], /No reading/);
+});
+
+test('recorded-only gaps show the previous date without carrying that value forward', () => {
+    const root = chartRoot();
+    const days = [...nights, {date: '2024-06-01', estimated_in_bed: 440}, {date: '2024-06-02', in_bed: 480}];
+    chart(root, days, 'recorded_in_bed', '2024-06-01', 30);
+    assert.match(root.innerHTML, /No readings.*Last recorded · 1 Mar 2024/);
+    assert.match(root.innerHTML, /include estimates/);
+    chart(root, days, 'in_bed', '2024-06-01', 30);
+    assert.match(root.innerHTML, /0 recorded/);
+    assert.match(root.innerHTML, /1 estimated/);
+    assert.match(root.slider['aria-valuetext'], /Estimated, 7h 20m/);
+    chart(root, days.slice(3), 'in_bed', '2024-06-01', 30);
+    assert.match(root.innerHTML, /No in-bed recordings through 1 June? 2024/);
+});
+
+test('daily sleep panel labels the in-bed source and leaves time asleep unchanged', () => {
+    const actual = sleepPanel(nights[0]);
+    assert.match(actual, /8h 0m/);
+    assert.match(actual, /Recorded/);
+    assert.doesNotMatch(actual, /Estimated|6h 55m/);
+    const missing = sleepPanel(nights[1]);
+    assert.match(missing, /In bed<\/small><b>—/);
+    assert.doesNotMatch(missing, /Estimated|Recorded/);
+    const estimate = sleepPanel(nights[2]);
+    assert.match(estimate, /6h 50m/);
+    assert.match(estimate, /7h 0m/);
+    assert.match(estimate, /Estimated/);
+    assert.match(estimate, /exclude gaps and time before falling asleep or after waking/);
+    assert.match(estimate, /width:100%/);
 });
 
 const page = (source, page = 1) => ({

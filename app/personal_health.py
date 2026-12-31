@@ -144,7 +144,7 @@ def _priority(source):
     return (0 if "watch" in text else 1 if "iphone" in text else 2, text)
 
 
-def _coverage(rows, *, sleep=False, bounds=None):
+def _coverage(rows, *, sleep=False, bounds=None, sleep_spans=None):
     """Sweep intervals once. A second device contributes only uncovered time.
 
     For cumulative samples distribute the quantity evenly over its interval.
@@ -190,6 +190,8 @@ def _coverage(rows, *, sleep=False, bounds=None):
             best = min(active)
             totals[best[-1] if sleep else "value"] += (stamp - last) * (
                 1 / 60 if sleep else rates[best])
+            if sleep_spans is not None:
+                sleep_spans.append((last, stamp, best[-1]))
         last = stamp
         if change == 0:
             if not active or key <= min(active):
@@ -202,6 +204,31 @@ def _coverage(rows, *, sleep=False, bounds=None):
     return totals
 
 
+def _awake_between_sleep(spans):
+    """Count only awake time bracketed by sleep in a continuous recording.
+
+    Spans are already ordered and disjoint after device and stage selection.
+    A gap ends the session. Never bridge unrecorded time between naps, or
+    assume an isolated awake sample represents time spent in bed.
+    """
+    end = None
+    sleeping = False
+    pending = included = 0.0
+    for start, stop, stage in spans:
+        if start != end:
+            sleeping = False
+            pending = 0.0
+        if stage == "awake":
+            if sleeping:
+                pending += stop - start
+        else:
+            included += pending
+            pending = 0.0
+            sleeping = True
+        end = stop
+    return included / 60
+
+
 def _daily(day, samples, bounds):
     grouped = defaultdict(list)
     for row in samples:
@@ -209,13 +236,17 @@ def _daily(day, samples, bounds):
     result = {"date": day.isoformat()}
     for kind, rows in grouped.items():
         if kind == SLEEP:
+            spans = []
             for bed in (True, False):
                 selected = [r for r in rows if (r["stage"] == "in_bed") == bed]
-                result.update({key: round(value, 2) for key, value in
-                               _coverage(selected, sleep=True).items()})
+                totals = _coverage(selected, sleep=True, sleep_spans=None if bed else spans)
+                result.update({key: round(value, 2) for key, value in totals.items()})
             if any(k in result for k in ("core", "deep", "rem", "asleep")):
                 result["sleep_minutes"] = round(sum(result.get(k, 0) for k in
                                                     ("core", "deep", "rem", "asleep")), 2)
+                if "in_bed" not in result:
+                    result["estimated_in_bed"] = round(
+                        result["sleep_minutes"] + _awake_between_sleep(spans), 2)
             continue
         field = METRICS[kind][2]
         if kind == "weight_body_mass":

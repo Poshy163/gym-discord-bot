@@ -130,6 +130,19 @@ iPhone sync**. Check the last test and upload there. Select a day and
 a metric in **Health** to see the trend and inspect original readings.
 **Import JSON** also accepts files from the same iPhone app.
 
+**In bed (min)** uses the recorded value when available. On dates with
+sleep but no in-bed recording, amber bars show an estimate. The journal
+adds time asleep and recorded awake intervals between sleep stages within
+each continuous session. It skips gaps between sessions and cannot tell
+how long you spent in bed before sleep or after waking. Dates with only
+awake samples stay blank. Select **In bed · recorded only (min)** to
+exclude estimates from the chart and average.
+
+Estimates are calculated locally when viewing history. They never create
+samples or change **Time asleep**. If a later upload includes an in-bed
+recording, the journal uses it on the next refresh. Apple explains the
+change in [its developer forum](https://developer.apple.com/forums/thread/766977).
+
 Open **Import coverage** to check the stored counts and earliest and latest
 record dates for each type. These counts span deliveries and exclude repeat
 IDs. They can differ from the phone log, which lists one sync at a time.

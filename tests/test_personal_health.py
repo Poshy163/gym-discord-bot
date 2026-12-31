@@ -144,7 +144,7 @@ def test_all_nine_data_types_are_owner_bound_and_replay_safe(db):
     expected = {"samples": 9, "days": [{
         "date": DAY, "heart_rate": 71.5, "min_hr": 60, "max_hr": 83, "resting_hr": 52,
         "hrv_ms": 41.5, "steps": 801, "active_kcal": 323.75, "exercise_minutes": 30,
-        "weight_kg": 76.5, "asleep": 480, "sleep_minutes": 480,
+        "weight_kg": 76.5, "asleep": 480, "sleep_minutes": 480, "estimated_in_bed": 480,
     }]}
     assert history.read(db, OWNER, UTC) == expected
     assert history.read(db, OTHER, UTC) == {"samples": 0, "days": []}
@@ -349,11 +349,80 @@ def test_staged_sleep_wins_over_asleep_and_in_bed_is_separate(db):
             "start": "2024-05-31T22:30:00+00:00", "end": DAY + "T06:30:00+00:00"} in detail["items"]
 
 
+def test_in_bed_estimate_counts_only_covered_sleep_and_interior_awake_minutes(db):
+    def stage(i, name, start, end, source=WATCH):
+        return _sleep(i, name, f"{DAY}T{start}:00Z", f"{DAY}T{end}:00Z", source)
+
+    stages = [
+        stage(1, "awake", "00:00", "00:30"),
+        stage(2, "core", "00:30", "01:00"),
+        stage(3, "awake", "01:00", "01:10"),
+        stage(4, "awake", "01:05", "01:15"),  # Overlap, including an exact repeat.
+        stage(5, "awake", "01:05", "01:15"),
+        stage(6, "deep", "01:15", "02:00"),
+        stage(7, "asleep", "00:30", "02:00", PHONE),
+        stage(8, "awake", "02:00", "02:15"),
+        stage(9, "awake", "09:00", "09:05"),
+        stage(10, "rem", "09:05", "09:35"),
+        stage(11, "awake", "09:35", "10:00"),
+    ]
+    assert health.ingest(db, OWNER, _page(sleep=stages[::-1]))["samples"] == len(stages)
+    daily = health.DailyHistory().read(db, OWNER, UTC)
+    assert daily == {"samples": 11, "days": [{
+        "date": DAY, "core": 30, "deep": 45, "rem": 30, "awake": 90,
+        "sleep_minutes": 105, "estimated_in_bed": 120,
+    }]}
+    detail = health.day_detail(db, OWNER, UTC, DAY, 1)
+    assert detail["total"] == 11
+    assert all(item["type"] != "Sleep · In bed" for item in detail["items"])
+
+
+def test_late_in_bed_reading_replaces_estimate_and_awake_alone_stays_blank(db):
+    history = health.DailyHistory()
+    page = _page(sleep=[
+        _sleep(1, "inBed", "2024-05-30T23:00:00Z", "2024-05-31T07:00:00Z"),
+        _sleep(2, "core", "2024-05-31T23:00:00Z", DAY + "T01:00:00Z"),
+        _sleep(3, "awake", DAY + "T01:00:00Z", DAY + "T01:05:00Z"),
+        _sleep(4, "awake", "2024-06-02T01:00:00Z", "2024-06-02T01:05:00Z"),
+    ])
+    health.ingest(db, OWNER, page)
+    assert history.read(db, OWNER, UTC)["days"] == [
+        {"date": "2024-05-31", "in_bed": 480},
+        {"date": DAY, "core": 120, "awake": 5, "sleep_minutes": 120, "estimated_in_bed": 120},
+        {"date": "2024-06-02", "awake": 5},
+    ]
+    # Closing the interval in a new batch adds five minutes of recorded wakefulness.
+    batch = _page(sleep=[_sleep(5, "deep", DAY + "T01:05:00Z", DAY + "T02:00:00Z")])
+    health.ingest(db, OWNER, batch)
+    assert history.read(db, OWNER, UTC)["days"][1]["estimated_in_bed"] == 180
+    health.ingest(db, OWNER, _page(sleep=[
+        _sleep(6, "inBed", "2024-05-31T22:30:00Z", DAY + "T02:10:00Z", PHONE),
+    ]))
+    assert health.ingest(db, OWNER, page)["repeated_samples"] == 4
+    result = history.read(db, OWNER, UTC)
+    assert result["samples"] == 6
+    assert result["days"][1] == {"date": DAY, "core": 120, "deep": 55, "awake": 5,
+                                "sleep_minutes": 175, "in_bed": 220}
+
+
+def test_estimate_uses_actual_elapsed_time_on_adelaide_clock_change(db):
+    tz = ZoneInfo("Australia/Adelaide")
+    health.ingest(db, OWNER, _page(sleep=[
+        _sleep(1, "core", "2024-10-05T23:00:00+09:30", "2024-10-06T01:55:00+09:30"),
+        _sleep(2, "awake", "2024-10-06T01:55:00+09:30", "2024-10-06T03:05:00+10:30"),
+        _sleep(3, "rem", "2024-10-06T03:05:00+10:30", "2024-10-06T04:00:00+10:30"),
+    ]))
+    assert health.DailyHistory().read(db, OWNER, tz)["days"] == [
+        {"date": "2024-10-06", "core": 175, "awake": 10, "rem": 55, "sleep_minutes": 230,
+         "estimated_in_bed": 240},
+    ]
+
+
 def test_zero_epoch_is_a_valid_sleep_end(db):
     sleep = _sleep(1, "core", "1969-12-31T23:00:00Z", "1970-01-01T00:00:00Z")
     health.ingest(db, OWNER, _page(sleep=[sleep]))
     assert health.DailyHistory().read(db, OWNER, UTC)["days"] == [
-        {"date": "1970-01-01", "core": 60, "sleep_minutes": 60},
+        {"date": "1970-01-01", "core": 60, "sleep_minutes": 60, "estimated_in_bed": 60},
     ]
 
 

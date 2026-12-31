@@ -45,6 +45,13 @@
 .health-summary {margin:16px 0 25px;align-items:end}
 .health-summary>div:last-child {text-align:right}
 .health-summary strong {font-size:1.62rem;letter-spacing:-.03em;color:var(--series)}
+.health-bed-key {display:flex;flex-wrap:wrap;justify-content:end;gap:2px 12px;margin-top:4px}
+.health-bed-key small {display:flex;align-items:center;gap:5px}
+.health-bed-key small::before {content:"";width:8px;height:10px;background:var(--series)}
+.health-bed-key .is-estimate::before {background:repeating-linear-gradient(var(--amber) 0 4px,transparent 4px 6px)}
+.health-bed-estimate {stroke:var(--amber);stroke-dasharray:7 2;opacity:.87}
+.health-page .is-estimate {color:var(--amber)}
+.health-bed-note {padding-top:12px;line-height:1.45}
 .health-plot {
     position:relative;margin:0 8px 29px 51px;
     height:clamp(152px,21vh,232px);color:var(--series);
@@ -58,6 +65,7 @@
     content:"";position:absolute;top:var(--pos);transform:translate(-55%,-50%);
     width:9px;height:9px;border-radius:50%;border:2px solid var(--card);background:var(--series);
 }
+.health-guide.is-estimate::before {background:var(--amber)}
 .health-tick {position:absolute;width:100%;border-top:1px dashed var(--grid)}
 .health-tick span,.health-axis {color:var(--muted);font-size:.8rem}
 .health-tick span {position:absolute;right:calc(100% + 9px);transform:translateY(-55%);white-space:nowrap;overflow-wrap:normal}
@@ -104,6 +112,7 @@
     .health-stages small {font-size:.78rem;gap:4px}
     .health-sleep .stat {font-size:1.55rem}
     .health-summary {gap:5px}
+    .health-summary:has(.health-bed-key) {display:grid;grid-template-columns:1fr 1fr}
     .health-summary strong {font-size:1.3rem}
     .health-summary small {font-size:.78rem}
     .health-plot {margin-right:2px;margin-left:44px}
