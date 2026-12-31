@@ -384,8 +384,8 @@ _SETTINGS: tuple[Setting, ...] = (
        help="Only change this if Strava moves the API host."),
     _S("STRAVA_MAPBOX_TOKEN", "secret", "", "strava", _strip,
        apply="worker", secret=True, label="Mapbox token",
-       help="Optional. When set, route maps render over a real basemap "
-            "instead of a bare line silhouette."),
+       help="Optional. Enables Mapbox Satellite Streets in the journal. "
+            "Visible tiles count toward your Mapbox account usage."),
     _S("STRAVA_MAP_STYLE", "str", "outdoors-v12", "strava",
        _stripped_or("outdoors-v12"),
        apply="worker", label="Mapbox style",

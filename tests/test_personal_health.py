@@ -188,6 +188,54 @@ def test_watch_and_phone_use_uncovered_time_and_one_instantaneous_source(db):
     assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 8
 
 
+@pytest.mark.parametrize(("kind", "field"), [
+    ("step_count", "steps"), ("active_energy", "active_kcal"),
+    ("apple_exercise_time", "exercise_minutes"),
+])
+def test_additive_summary_counts_exact_repeats_once_before_source_selection(db, kind, field):
+    end = DAY + "T08:30:00Z"
+    later = DAY + "T09:00:00Z"
+    history = health.DailyHistory()
+    original = _page(_series(kind, _sample(1, 20, MORNING, end), _sample(2, 20, MORNING, later, PHONE),
+                             _sample(3, 5, later), _sample(4, 15, later)))
+    health.ingest(db, OWNER, original)
+    # The phone contributes 10 in the second half hour, plus both distinct
+    # instantaneous values on the watch at the endpoint.
+    expected = [{"date": DAY, field: 50}]
+    assert history.read(db, OWNER, UTC) == {"samples": 4, "days": expected}
+    repeats = _page(_series(kind, _sample(5, 20, MORNING, end), _sample(6, 20, MORNING, later, PHONE),
+                            _sample(7, 5, later)))
+    assert health.ingest(db, OWNER, repeats)["samples"] == 3
+    assert history.read(db, OWNER, UTC) == {"samples": 7, "days": expected}
+    assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 7
+
+
+def test_heart_metrics_distinguish_source_kind_value_and_both_timestamps(db):
+    samples = [
+        _sample(1, 60), _sample(2, 60, source=PHONE), _sample(3, 60, end=DAY + "T08:00:01Z"),
+        _sample(4, 60, DAY + "T08:00:00.001Z"), _sample(5, 90),
+        _sample(6, 60, DAY + "T17:30:00+09:30"),  # Matches first reading.
+    ]
+    page = _page(*(_series(k, *samples) for k in ("heart_rate", "resting_heart_rate", "heart_rate_variability")))
+    assert health.ingest(db, OWNER, page)["samples"] == 18
+    assert health.DailyHistory().read(db, OWNER, UTC) == {
+        "samples": 18, "days": [{"date": DAY, "heart_rate": 66, "min_hr": 60, "max_hr": 90,
+                                  "resting_hr": 66, "hrv_ms": 66}],
+    }
+    assert len(health.day_detail(db, OWNER, UTC, DAY, 1)["items"]) == 18
+
+
+def test_repeated_interval_across_midnight_keeps_rounding_and_all_raw_records(db):
+    start, end = DAY + "T23:45:00Z", "2024-06-02T00:45:00Z"
+    history = health.DailyHistory()
+    for n in (1, 2):
+        health.ingest(db, OWNER, _page(_series("step_count", _sample(n, 121, start, end))))
+        assert history.read(db, OWNER, UTC) == {
+            "samples": n, "days": [{"date": DAY, "steps": 30}, {"date": "2024-06-02", "steps": 91}],
+        }
+        assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == n
+
+
 def test_watch_interval_covers_its_start_but_not_its_end(db):
     end = DAY + "T08:05:00Z"
     page = _page(_series(
@@ -391,6 +439,10 @@ def test_same_time_weight_correction_wins_in_both_views_without_replacing_scale(
     assert [row["value"] for row in health.day_detail(db, OWNER, UTC, DAY, 1)["items"]] == [79, 81]
     scale = {"id": 19, "weight_kg": 80, "recorded_at": MORNING}
     assert health.merge_weights(db, OWNER, [scale]) == [scale]
+    # A new correction may intentionally restore the original value.
+    health.ingest(db, OWNER, _page(_series("weight_body_mass", _sample(3, 81))))
+    assert history.read(db, OWNER, UTC) == {"days": [{"date": DAY, "weight_kg": 81}], "samples": 3}
+    assert [row["weight_kg"] for row in health.merge_weights(db, OWNER, [])] == [81]
 
 
 def test_raw_pages_are_stable_and_owner_scoped(db):

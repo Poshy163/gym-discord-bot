@@ -11,7 +11,7 @@ function scene(lat = 0, lon = 0, zoom = 12, width = 512, height = 256) {
     };
 }
 
-function mockImages(t, track) {
+function mockImages(t, track, layer = 'street') {
     const requests = [], draws = [], changes = [];
     const prev = globalThis.Image;
     t.after(() => {
@@ -21,7 +21,7 @@ function mockImages(t, track) {
     globalThis.Image = class {
         set src(url) {
             assert.equal(this.referrerPolicy, 'origin');
-            assert.match(url, /^https:\/\/tile\.openstreetmap\.org\/\d+\/\d+\/\d+\.png$/);
+            if (layer === 'street') assert.match(url, /^https:\/\/tile\.openstreetmap\.org\/\d+\/\d+\/\d+\.png$/);
             this.url = url;
             requests.push(this);
         }
@@ -30,7 +30,7 @@ function mockImages(t, track) {
             this.cancelled = true;
         }
     };
-    const map = createStreetMap(track, () => changes.push(1));
+    const map = createStreetMap(track, () => changes.push(1), layer);
     const draw = (view, scheme = 'light') => map.draw({drawImage: (...args) => draws.push(args)}, view, {colorScheme: scheme});
     t.after(() => map.destroy());
     return {requests, draws, changes, draw, map};
@@ -165,4 +165,38 @@ test('dark theme draws a filtered canvas once per image and preserves the origin
     assert.equal(tints, 4);
     draw(view);
     assert.ok(draws.slice(-4).every(args => requests.includes(args[0])));
+});
+
+test('Mapbox uses authenticated local 512px tiles one zoom down without exposing the token', t => {
+    const {track, view} = scene(0, 0, 17, 960, 768);
+    const {requests, draw, draws} = mockImages(t, track, 'mapbox');
+    assert.equal(draw(view, 'dark'), 'loading');
+    assert.equal(requests.length, 4);
+    assert.deepEqual(requests.map(r => r.url).sort(),
+        visibleTiles(track, view, 19, 512).map(t => '/api/maps/satellite/' + t.key).sort());
+    assert.ok(requests.every(r => r.url.startsWith('/api/maps/satellite/16/')));
+    requests.forEach(img => img.onload());
+    assert.equal(draw(view, 'dark'), 'ready');
+    assert.equal(draws.length, 4);
+    for (const [img, x, y, w, h, , , width, height] of draws) {
+        assert.ok(requests.includes(img));
+        assert.ok(x >= 0 && y >= 0 && x + w <= 512 && y + h <= 512);
+        assert.equal(w, width);
+        assert.equal(h, height);
+    }
+});
+
+test('EOX uses row before column, preserves colour, caps at z14 and cancels on close', t => {
+    const {track, view} = scene(-34, 135, 16, 800, 600);
+    const {requests, draw, draws, map} = mockImages(t, track, 'eox');
+    draw(view, 'dark');
+    const expected = visibleTiles(track, view, 14);
+    assert.ok(expected.length && expected.every(v => v.z === 14));
+    assert.deepEqual(requests.map(r => r.url), expected.slice(0,4).map(v =>
+        'https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/14/' + v.row + '/' + v.tx + '.jpg'));
+    requests[0].onload();
+    draw(view, 'dark');
+    assert.equal(draws[0][0], requests[0]);
+    map.destroy();
+    assert.ok(requests.slice(1).every(r => r.cancelled));
 });

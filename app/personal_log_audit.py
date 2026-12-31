@@ -38,14 +38,17 @@ def _report(label, times, tz, detail, issues):
 
 def _weights(saved, tz):
     issues = set()
-    for a, b in pairwise(saved):
-        if a == b:
-            issues.add((b, "Multiple weigh-ins at the same time"))
-        elif b - a <= 60:
-            issues.add((b, "Two weigh-ins within one minute"))
-        elif b - a <= _SESSION:
-            issues.add((b, "Two weigh-ins within one 30-minute session"))
-    return _report("Saved weigh-ins", saved, tz, "Scale and manual entries", issues)
+    for (a, first), (b, second) in pairwise(saved):
+        if b - a > _SESSION:
+            continue
+        match = "same weight" if first == second else "different weights"
+        when = "at the same time"
+        if b > a:
+            seconds = f"{b - a:.6f}".rstrip("0").rstrip(".")
+            when = f"{seconds} second{'s' if seconds != '1' else ''} apart"
+        issues.add((b, f"Two weigh-ins {when} · {match}"))
+    return _report("Saved weigh-ins", [t for t, _ in saved], tz,
+                   "Scale and manual entries · Checks for weigh-ins within 30 minutes", issues)
 
 
 def _composition(rows, tz):
@@ -115,19 +118,30 @@ def _nutrition(meals, pairs, tz):
             when = "at the same time" if t == previous[key] else "within one minute"
             issues.add((t, f"Matching nutrition entries {when}"))
         previous[key] = t
+    close_pairs = 0
     for calorie_time, protein_time, same_note in pairs:
         t = _stamp(calorie_time)
         if not same_note:
             issues.add((t, "Different labels prevent pairing entries from one source"))
-        elif t != _stamp(protein_time):
-            issues.add((t, "Paired calories and protein have different timestamps"))
-    return _report("Nutrition", times, tz, "Paired calories and protein count once", issues)
+        elif (protein := _parse_iso(protein_time)) is None:
+            issues.add((t, "Paired protein has an invalid timestamp"))
+        elif datetime.fromtimestamp(t, tz).date() != protein.astimezone(tz).date():
+            issues.add((t, "Paired calories and protein fall on different local dates"))
+        elif abs(t - protein.timestamp()) > 60:
+            issues.add((t, "Paired calorie and protein timestamps differ by more than 60 seconds"))
+        elif t != protein.timestamp():
+            close_pairs += 1
+    detail = "Paired calories and protein count once"
+    if close_pairs:
+        detail += f" · {_count(close_pairs, 'pair')} saved up to 60 seconds apart on the same day"
+    return _report("Nutrition", times, tz, detail, issues)
 
 
 def audit(db, uid, tz, data):
     """Return counts and dated review reasons, never measurements, notes or IDs."""
     weights = data["weights"]
-    saved = sorted(_stamp(r["recorded_at"]) for r in weights if not r.get("phone"))
+    saved = [(_stamp(r["recorded_at"]), r["weight_kg"]) for r in weights if not r.get("phone")]
+    saved.sort(key=lambda entry: entry[0])
     with db._read_snapshot() as conn:
         composition = conn.execute("""
             SELECT metric, recorded_at, EXISTS (
@@ -144,4 +158,4 @@ def audit(db, uid, tz, data):
             WHERE c.user_id=? AND (c.note IS NOT p.note OR c.logged_at<>p.logged_at)
         """, (uid,)).fetchall()
     return [_weights(saved, tz), _composition(composition, tz),
-            _phone(phone, saved, weights, tz), _nutrition(data["meals"], pairs, tz)]
+            _phone(phone, [t for t, _ in saved], weights, tz), _nutrition(data["meals"], pairs, tz)]

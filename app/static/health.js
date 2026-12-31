@@ -337,7 +337,7 @@ export async function renderHealth(view, data) {
         </div>
         <section class="panel health-sleep"></section>
         <details class="panel health-samples"><summary></summary>
-            <p class="muted">All original readings are shown here. For overlapping steps, exercise and active energy, the daily total favours Apple Watch, then iPhone, then other sources. Heart rate uses the sample average. Weight uses the last reading.</p>
+            <p class="muted">All original readings are shown here. Daily summaries count exact repeats from one source once. For overlapping steps, exercise and active energy, the daily total favours Apple Watch, then iPhone, then other sources. Heart rate uses the sample average. Weight uses the last reading.</p>
             <div data-rows></div></details>
         <section class="panel health-history"></section>`;
     const find = selector => root.querySelector(selector);

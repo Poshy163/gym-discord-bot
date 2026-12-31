@@ -22,7 +22,9 @@ from . import (
     personal_audit,
     personal_coverage,
     personal_health,
+    personal_maps,
     personal_phone,
+    personal_route_details,
     personal_strava,
     personal_workouts,
     targets,
@@ -42,7 +44,7 @@ SETTINGS = {
     "HA_DISABLED", "HA_POLL_MINUTES", "HA_BACKFILL_DAYS", "HA_VERIFY_SSL", "HA_IGNORE_ENTITIES",
     "HEVY_DISABLED", "HEVY_POLL_MINUTES", "HEVY_EDIT_SYNC", "HEVY_FEED_CHANNEL_ID",
     "DISCORD_TOKEN", "ADMIN_USER_IDS", "COMMAND_SCOPE", "GUILD_ID",
-    "STRAVA_DISABLED", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET",
+    "STRAVA_DISABLED", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_MAPBOX_TOKEN",
 }
 
 
@@ -402,7 +404,10 @@ def build_app(
             if items:
                 groups.append({**group, "items": items})
         worker = supervisor.status() if supervisor else {"state": "not_configured"}
+        style = settings.current()["STRAVA_MAP_STYLE"]
         return web.json_response({
+            "legacy_map_style": style if style in {"outdoors-v12", "satellite-streets-v12", "streets-v12",
+                                                    "satellite-v9"} else "custom",
             "groups": groups, "pending": sorted(SETTINGS.intersection(payload["pending"])),
             "worker": {"state": worker["state"], "headline": worker.get("headline", "")},
         })
@@ -657,18 +662,24 @@ def build_app(
             request.query.get("date"), request.query.get("page", "1")))
 
     async def route_points(request: web.Request) -> web.Response:
-        points = await asyncio.to_thread(personal_apple.get_route, db, _uid(), request.match_info["rid"])
+        uid, rid = _uid(), request.match_info["rid"]
+        points = await asyncio.to_thread(personal_apple.get_route, db, uid, rid)
         if points is None:
             raise web.HTTPNotFound(text="Route unavailable.")
-        return web.Response(text=await asyncio.to_thread(json.dumps, {"route": points}),
-                            content_type="application/json")
+        info = await asyncio.to_thread(personal_route_details.details, db, uid, rid)
+        payload = {"route": points, **(info or {}), "satellite_provider": personal_maps.provider(settings)}
+        return web.Response(text=await asyncio.to_thread(json.dumps, payload), content_type="application/json")
+
+    async def satellite(request: web.Request) -> web.Response:
+        _uid()
+        return await personal_maps.satellite(request, settings)
 
     async def asset(request: web.Request) -> web.Response:
         name = request.match_info["name"]
         if name not in {
             "style.css", "ui.js", "fitness.js", "app.js",
             "apple-import.js", "phone.js", "routes.js", "track.js", "street-map.js",
-            "routes.css", "health.js", "health.css", "audit.js",
+            "routes.css", "route-stats.js", "mapbox-logo.svg", "health.js", "health.css", "audit.js",
         }:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
@@ -692,7 +703,7 @@ def build_app(
             "Content-Security-Policy",
             "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
-            "img-src 'self' https://tile.openstreetmap.org",
+            "img-src 'self' https://tile.openstreetmap.org https://tiles.maps.eox.at",
         )
         return resp
 
@@ -703,6 +714,7 @@ def build_app(
     receiver.router.add_post(personal_phone.UPLOAD_PATH, health_upload, name="phone-ingest")
     app[PHONE_RECEIVER] = receiver
     app.cleanup_ctx.append(poll_scale)
+    app.cleanup_ctx.append(personal_maps.open_tiles)
     app.add_routes([
         web.get("/login", login_get), web.post("/login", login_post),
         web.post("/logout", logout_post),
@@ -718,6 +730,7 @@ def build_app(
         web.get("/api/apple/phone", phone_settings),
         web.post("/api/apple/phone", phone_settings),
         web.get("/api/apple/routes/{rid}", route_points),
+        web.get("/api/maps/satellite/{z}/{x}/{y}", satellite, allow_head=False),
         web.get("/api/health", health_summary),
         web.get("/api/health/coverage", health_coverage),
         web.get("/api/health/audit", health_audit, allow_head=False),

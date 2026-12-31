@@ -77,13 +77,25 @@ def test_weigh_in_sessions_and_unlinked_composition_hidden_from_normal_history(d
     weight = result["Saved weigh-ins"]
     assert weight["count"] == 5 and len(weight["review"]) == 3
     assert "2024-06-02 to 2024-06-06" in weight["detail"] and "3 days" in weight["detail"]
-    assert any("01:00:00" in item and "same time" in item for item in weight["review"])
-    assert any("one minute" in item for item in weight["review"])
-    assert any("30-minute" in item for item in weight["review"])
+    assert any("01:00:00" in item and "same time · same weight" in item for item in weight["review"])
+    assert any("45 seconds apart · same weight" in item for item in weight["review"])
+    assert any("1755 seconds apart" in item for item in weight["review"])
     composition = result["Body composition"]
     assert composition["count"] == 4 and len(composition["review"]) == 2
     assert any("05:00:00" in item and "no saved" in item for item in composition["review"])
     assert any("one minute" in item for item in composition["review"])
+
+
+def test_saved_weigh_ins_compare_values_privately_and_show_fractional_seconds(db):
+    db.set_bodyweight(0, OWNER, 77.321, recorded_at=START)
+    db.set_bodyweight(0, OWNER, 77.322, recorded_at=START + timedelta(milliseconds=375))
+    db.set_bodyweight(0, OWNER, 77.322, recorded_at=START + timedelta(seconds=1800, milliseconds=375))
+    db.set_bodyweight(0, OWNER, 77.322, recorded_at=START + timedelta(seconds=3600, milliseconds=376))
+    items = _report(db)["Saved weigh-ins"]["review"]
+    assert len(items) == 2
+    assert "0.375 seconds apart · different weights" in items[1]
+    assert "1800 seconds apart · same weight" in items[0]
+    assert "77.322" not in str(items)
 
 
 def test_phone_scale_overlap_ties_and_repeated_readings_are_expected(db):
@@ -142,6 +154,21 @@ def test_nutrition_inconsistent_links_are_owner_scoped(db):
     assert result["count"] == 4 and len(result["review"]) == 2
     assert any("labels" in item for item in result["review"])
     assert any("timestamps" in item for item in result["review"])
+
+
+def test_paired_macros_allow_brief_delays_only_on_the_same_local_date(db):
+    midnight = START - timedelta(hours=1)
+    # Independent timestamps from older clients can be in either order.
+    for source, when, offset in [(1, START, 0.001), (2, START, -60), (3, START, 60),
+                                 (4, START, 60.001), (5, midnight, -0.001), (6, START, 0)]:
+        db.calorie_add(0, OWNER, PRIVATE, 80 * source, note=PRIVATE, logged_at=when, message_id=source)
+        db.protein_add(0, OWNER, PRIVATE, 20, note=PRIVATE,
+                       logged_at=when + timedelta(seconds=offset), message_id=source)
+    report = _report(db)["Nutrition"]
+    assert report["count"] == 6 and len(report["review"]) == 2
+    assert "3 pairs saved up to 60 seconds apart on the same day" in report["detail"]
+    assert "more than 60 seconds" in report["review"][0]
+    assert "00:00:00" in report["review"][1] and "different local dates" in report["review"][1]
 
 
 def test_repeated_local_time_during_dst_is_not_a_duplicate(db):

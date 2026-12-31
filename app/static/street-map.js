@@ -1,6 +1,7 @@
-// Optional OpenStreetMap layer. The route viewer creates this only after
-// consent. Use normal browser caching and only the tiles on screen.
+// Only the open route requests tiles. Use browser caching and no prefetch.
 // https://operations.osmfoundation.org/policies/tiles/
+// https://cloudless.eox.at/license-non-commercial
+// https://docs.mapbox.com/api/maps/static-tiles/
 const DEG = 6371008.8 * Math.PI / 180;
 const LIMIT = 85.0511287798066;
 const TILE = 256;
@@ -11,9 +12,20 @@ const wrap = (x, n) => ((x % n) + n) % n;
 const tileY = (lat, n) => n * (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2;
 const latitude = (row, n) => Math.atan(Math.sinh(Math.PI * (1 - 2 * row / n))) * 180 / Math.PI;
 
+// The unmodified logo comes from https://docs.mapbox.com/help/dive-deeper/attribution/
+export function mapboxCredit(hidden = false) {
+    return `<div class="route-credit satellite-credit" data-mapbox${hidden ? ' hidden' : ''}>
+            <a href="https://www.mapbox.com/" target="_blank" rel="noopener noreferrer"><img src="/static/mapbox-logo.svg" alt="Mapbox" width="80" height="20"></a>
+            <span><a href="https://www.mapbox.com/about/maps" target="_blank" rel="noopener noreferrer">© Mapbox</a>
+            <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap</a>
+            <a href="https://www.maxar.com/" target="_blank" rel="noopener noreferrer">© Maxar</a>
+            <a href="https://apps.mapbox.com/feedback/" target="_blank" rel="noopener noreferrer">Improve this map</a></span>
+        </div>`;
+}
+
 // Keep the GPS overlay in its original local metric projection. Invert
 // Mercator at row edges so the imagery lines up even at high latitudes.
-export function visibleTiles(track, view) {
+export function visibleTiles(track, view, maxZoom = 19, tileSize = TILE) {
     const {width, height, scale, x, y} = view;
     const {dx, centerLat, centerLon} = track;
     const world = scale * dx * 360;
@@ -25,7 +37,7 @@ export function visibleTiles(track, view) {
     if (south >= north) return [];
     // ~200–400 CSS pixels per tile keeps labels readable and avoids
     // fetching a higher zoom just because a phone has a high pixel ratio.
-    const z = Math.max(0, Math.min(19, Math.floor(Math.log2(world / 200))));
+    const z = Math.max(0, Math.min(maxZoom, Math.floor(Math.log2(world / 200 * TILE / tileSize))));
     const n = 2 ** z, size = world / n;
     const origin = x - world * (centerLon + 180) / 360;
     const first = Math.floor(-origin / size), end = Math.ceil((width - origin) / size);
@@ -71,7 +83,7 @@ function darkTile(image) {
     return canvas;
 }
 
-function paint(ctx, cache, tile, view, dark) {
+function paint(ctx, cache, tile, view, dark, tileSize) {
     const {z, tx, row, left, right, screenY} = tile;
     // While zooming, reuse loaded ancestors, never request them speculatively.
     for (let level = 0; level <= Math.min(z, 3); level++) {
@@ -80,7 +92,7 @@ function paint(ctx, cache, tile, view, dark) {
         const entry = cache.get(key);
         if (entry?.state !== 'ready') continue;
         const image = dark ? (entry.dark ??= darkTile(entry.image)) : entry.image;
-        const extent = TILE / factor;
+        const extent = tileSize / factor;
         // Past zoom 19 a tile may span tens of thousands of CSS pixels.
         // Limit the draw to the visible part of the decoded image.
         const x = Math.max(0, left), width = Math.min(right, view.width) - x;
@@ -100,7 +112,9 @@ function paint(ctx, cache, tile, view, dark) {
     }
 }
 
-export function createStreetMap(track, redraw) {
+export function createStreetMap(track, redraw, layer = 'street') {
+    // A 512px Mapbox tile covers four 256px tiles at the next zoom.
+    const tileSize = layer === 'mapbox' ? 512 : TILE;
     const cache = new Map();
     let visible = new Set(), queue = [], active = 0, timer, closed = false;
 
@@ -124,7 +138,11 @@ export function createStreetMap(track, redraw) {
             image.onerror = () => finish('error');
             image.referrerPolicy = 'origin';
             image.decoding = 'async';
-            image.src = `https://tile.openstreetmap.org/${key}.png`;
+            const [z, x, y] = key.split('/');
+            if (layer === 'mapbox') image.src = '/api/maps/satellite/' + key;
+            else if (layer === 'eox') {
+                image.src = `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/${z}/${y}/${x}.jpg`;
+            } else image.src = `https://tile.openstreetmap.org/${key}.png`;
         }
     }
 
@@ -148,16 +166,16 @@ export function createStreetMap(track, redraw) {
 
     function draw(ctx, view, style) {
         if (closed) return 'error';
-        const tiles = visibleTiles(track, view);
+        const tiles = visibleTiles(track, view, layer === 'eox' ? 14 : 19, tileSize);
         update(tiles);
         if (!tiles.length) return 'error';
-        const dark = style.colorScheme === 'dark';
+        const dark = layer === 'street' && style.colorScheme === 'dark';
         let ready = true, failed = false;
         for (const tile of tiles) {
             const state = cache.get(tile.key)?.state;
             if (state === 'error') failed = true;
             else if (state !== 'ready') ready = false;
-            paint(ctx, cache, tile, view, dark);
+            paint(ctx, cache, tile, view, dark, tileSize);
         }
         return ready ? (failed ? 'error' : 'ready') : 'loading';
     }

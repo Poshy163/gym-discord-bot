@@ -218,13 +218,18 @@ def _daily(day, samples, bounds):
                                                     ("core", "deep", "rem", "asleep")), 2)
             continue
         field = METRICS[kind][2]
-        if kind in ADDITIVE:
-            total = _coverage(rows, bounds=bounds)["value"]
-            result[field] = round(total) if field == "steps" else round(total, 2)
-        elif kind == "weight_body_mass":
+        if kind == "weight_body_mass":
             result[field] = rows[-1]["quantity"]
+            continue
+        # A second UUID can repeat an observation exactly. Count it once
+        # within this metric, before device selection or midnight rounding.
+        unique = {(r["source"], r["started"], r["ended"], r["quantity"], r["stage"]): r
+                  for r in rows}
+        if kind in ADDITIVE:
+            total = _coverage(unique.values(), bounds=bounds)["value"]
+            result[field] = round(total) if field == "steps" else round(total, 2)
         else:
-            values = [r["quantity"] for r in rows]
+            values = [r["quantity"] for r in unique.values()]
             result[field] = round(math.fsum(values) / len(values), 2)
             if kind == "heart_rate":
                 result.update(min_hr=min(values), max_hr=max(values))

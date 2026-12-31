@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    prepareTrack, profileIndex, profilePaths, fitView, resizeView, moveView, ruler, nearestSample, showRoute,
+    prepareTrack, profileIndex, profilePaths, fitView, resizeView, moveView, ruler, nearestSample, showRoute, renderViewer, privateRoutes, setPrivateRoutes,
 } from '../app/static/routes.js';
 
 const near = (a, b, epsilon = 1e-6) => assert.ok(Math.abs(a - b) < epsilon, `${a} ≉ ${b}`);
@@ -181,4 +181,36 @@ test('loads the encoded route ID once and discards late replies on close', async
     assert.ok(modal.removed);
     assert.equal(panel.innerHTML, undefined);
     assert.ok(modal.innerHTML.includes('&lt;b&gt;Ride&lt;/b&gt;'));
+});
+
+test('routes default to online maps with a persistent browser opt-out', t => {
+    const previous = globalThis.localStorage;
+    const store = new Map();
+    globalThis.localStorage = {getItem: key => store.get(key), setItem: (k,v) => store.set(k,v)};
+    t.after(() => {
+        setPrivateRoutes(false);
+        if (previous) globalThis.localStorage = previous;
+        else delete globalThis.localStorage;
+    });
+    assert.equal(privateRoutes(), false);
+    setPrivateRoutes(true);
+    assert.equal(privateRoutes(), true);
+    assert.equal(store.get('gym.offlineRoutes'), '1');
+    setPrivateRoutes(false);
+    assert.equal(store.get('gym.offlineRoutes'), '0');
+});
+
+test('route controls show recorded metrics only and a single fix stays inspectable', () => {
+    const html = renderViewer(prepareTrack([point(1, 2)]), {});
+    for (const layer of ['street', 'satellite', 'grid']) assert.ok(html.includes('data-layer="' + layer + '"'));
+    assert.doesNotMatch(html, /data-plot=|undefined|Infinity|NaN/);
+    assert.match(html, /data-play disabled/);
+    const track = prepareTrack([sample[0], {...sample[1], t: '2024-03-12T13:30:10Z'}]);
+    const rich = renderViewer(track, {}, {samples: [[sample[0].t, 146]]});
+    for (const plot of ['alt', 'hr', 'speed']) assert.ok(rich.includes('data-plot="' + plot + '"'));
+    assert.match(rich, /© Mapbox/);
+    assert.match(rich, /© Maxar/);
+    assert.match(rich, /© OpenStreetMap/);
+    assert.match(rich, /EOxCloudless/);
+    assert.doesNotMatch(rich, /access_token|api[.]mapbox[.]com/);
 });

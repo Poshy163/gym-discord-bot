@@ -81,11 +81,28 @@ chart range. Keep the file private. For a complete restore, use the
   between recorded points and excludes gaps and isolated spikes. Estimated
   ascent and descent ignore small reversals below three metres. These
   display calculations leave the original samples intact.
-- The street layer is off each time you open a route. **Street map → Load
-  map** requests visible [OpenStreetMap](https://www.openstreetmap.org/copyright)
-  tiles directly from your browser. This shares the approximate area,
-  your IP address and site origin with the provider. Tiles may be cached
-  by your browser. Select **Hide streets** to return to the local grid.
+- Use **Elevation**, **Heart rate** or **Speed** to change the chart. Heart
+  rate uses the nearest sample within 15 seconds. The heart summary uses
+  readings during the workout, including pauses. GPS speed and pace use a
+  short rolling window. Overall averages use workout distance and duration.
+  Select a kilometre split to inspect its endpoint. Split times include
+  stops and stay blank across GPS breaks.
+- Opening a route starts on **Street** using
+  [OpenStreetMap](https://www.openstreetmap.org/copyright). Select **Satellite**
+  to see [Mapbox Satellite Streets](https://docs.mapbox.com/api/maps/static-tiles/)
+  with road labels. It reuses the server's Mapbox token under **Settings →
+  Strava & Mapbox**. Use **Preview Mapbox** there to test one Sydney
+  Harbour tile without opening a private route. No Strava account or sync is required. The server
+  requests visible tiles, which count toward [Mapbox usage](https://www.mapbox.com/pricing).
+  The [Mapbox logo](https://docs.mapbox.com/help/dive-deeper/attribution/)
+  is served locally for attribution. Without a token, **Satellite** uses
+  [EOxCloudless 2025](https://cloudless.eox.at/license-non-commercial)
+  for personal, non-commercial use. If Mapbox fails, choose **Try EOX imagery**.
+- Online providers see the visible area. Street and EOX tiles load from your
+  browser and share your IP and site origin. Mapbox sees the server IP.
+  The route line and health readings stay local. **Grid** stops new tile
+  requests. In Training, check **Open routes offline** before opening a
+  route to start on the local grid every time in this browser.
 - **Sync Strava** appears for linked profiles. It fetches up to 100
   recent workouts from the last 90 days.
 
@@ -110,7 +127,9 @@ of the signed-in profile. It lists even single days without recordings
 between the earliest and latest days for each regular metric. Sleep checks
 distinguish time asleep from nights with only in-bed or awake readings.
 Identical timestamps, intervals and values are compared across sample IDs,
-with separate counts for same-source matches and device overlap. Expand the
+with separate counts for same-source matches and device overlap. Daily
+summaries count exact repeats from one source once. The original readings
+remain available and the latest weight correction still wins. Expand the
 date lists to investigate. Training, weight and nutrition are event logs, so
 a break between entries alone does not indicate failed delivery. These checks
 use the local journal and cannot recover records absent from the phone upload.

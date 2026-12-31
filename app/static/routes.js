@@ -1,8 +1,18 @@
-// All route measurements and overlays are drawn locally. Only an explicit
-// request for a street layer in this dialog can trigger external tile loads.
 import {dateTime, duration, esc, fmt, icon, request} from './ui.js';
 import {analyzeTrack, distanceMetres} from './track.js';
-import {createStreetMap} from './street-map.js';
+import {createStreetMap, mapboxCredit} from './street-map.js';
+import {detailsMarkup, pace, pointMetrics, pulseLabel, speedLabel, workoutStats} from './route-stats.js';
+
+const preference = 'gym.offlineRoutes';
+let offline;
+export function privateRoutes() {
+    if (offline != null) return offline;
+    try { return localStorage.getItem(preference) === '1'; } catch { return false; }
+}
+export function setPrivateRoutes(value) {
+    offline = value;
+    try { localStorage.setItem(preference, value ? '1' : '0'); } catch { /* session only */ }
+}
 
 const R = 6371008.8; // Mean Earth radius in metres
 const rad = Math.PI / 180;
@@ -242,7 +252,8 @@ export function profilePaths(track, columns = 720) {
     return {line, area};
 }
 
-function renderViewer(track, apple) {
+export function renderViewer(track, apple, heart = {}) {
+    const peak = pointMetrics(track.points, heart.samples);
     const {area, line} = profilePaths(track);
     const {points, gaps, omitted} = track;
     const height = !!line;
@@ -254,18 +265,17 @@ function renderViewer(track, apple) {
     return `<div class="route-map">
         <canvas tabindex="0" aria-label="GPS track. Arrow keys pan, plus and minus zoom, zero fits the route."></canvas>
         <div class="route-north" aria-hidden="true">N</div>
-        <button class="street-toggle" data-streets aria-pressed="false">
-            <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 5L7 3 13 5 18 3V15L13 17 7 15 2 17ZM7 3V15M13 5V17"/></svg>
-            <span>Street map</span>
-        </button>
-        <div class="street-prompt" hidden>
-            <strong>Load streets for this route?</strong>
-            <small>OpenStreetMap receives your IP address, the journal’s site address and the area you view. Your GPS file stays here.</small>
-            <div class="actions"><button data-cancel>Cancel</button><button class="primary" data-enable>Load map</button></div>
+        <div class="route-layers" role="group" aria-label="Map layer">
+            <button data-layer="street">Street</button>
+            <button data-layer="satellite">Satellite</button>
+            <button data-layer="grid" title="No online map">Grid</button>
         </div>
         <div class="route-scale"></div>
-        <a class="route-credit" hidden href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors</a>
-        <div role="status" class="street-status" hidden></div>
+        <a class="route-credit" data-osm hidden href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors</a>
+        <div class="route-credit satellite-credit" data-eox hidden>EOxCloudless <a href="https://cloudless.eox.at" target="_blank" rel="noopener noreferrer">https://cloudless.eox.at</a> by <a href="https://eox.at" target="_blank" rel="noopener noreferrer">EOX IT Services GmbH</a> (Contains modified Copernicus Sentinel data 2025) · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a></div>
+        ${mapboxCredit(true)}
+        <div role="status" class="street-status" hidden><span></span>
+            <button class="link" data-fallback hidden>Try EOX imagery</button></div>
         <span class="route-marker route-start"></span><span class="route-marker route-finish"></span>
         <span class="route-probe" hidden></span>
         <div class="route-tools">
@@ -283,6 +293,11 @@ function renderViewer(track, apple) {
         </div>
         ${discrepancy ? `<small class="route-caution">GPS is ${distance(Math.abs(track.total - apple.distance_m))} ${track.total < apple.distance_m ? 'shorter' : 'longer'} than the workout. ${points.length < 20 ? 'Only ' + points.length + ' GPS points were recorded.' : 'The recorded path may be incomplete or affected by drift.'}</small>` : ''}
         <div class="route-graph">
+            <div class="profile-options" role="group" aria-label="Profile metric">
+                ${height ? '<button data-plot="alt">Elevation</button>' : ''}
+                ${points.some(p => p.hr != null) ? '<button data-plot="hr">Heart rate</button>' : ''}
+                ${peak != null ? '<button data-plot="speed">Speed</button>' : ''}
+            </div>
             <div class="row route-label"><h3>${height ? 'Elevation profile' : 'Route position'}</h3>
                 <small>${height ? elevation(track.low) + ' to ' + elevation(track.high) : 'No altitude data'}</small></div>
             <div class="route-profile${height ? '' : ' route-flat'}" tabindex="0" role="slider" aria-label="Inspect route position"
@@ -307,20 +322,27 @@ function renderViewer(track, apple) {
             <div><small>Selected point</small><strong data-distance></strong></div>
             <div><small>Elevation</small><strong data-alt></strong></div>
             <div><small>Local time</small><strong data-time></strong></div>
+            <div><small>GPS speed</small><strong data-speed></strong></div>
+            <div><small>Pace</small><strong data-pace></strong></div>
+            <div><small>Nearby HR</small><strong data-hr></strong></div>
         </div>
         <div class="route-location">
             <button data-reveal class="link" aria-expanded="false">${icon('target')} <span>Show coordinates</span></button>
             <span data-coords hidden></span>
         </div>
+        <div class="route-summary route-more">${workoutStats(apple, heart)}</div>
+        ${detailsMarkup(track, apple, heart, peak)}
         <details class="route-notes">
             <summary>${points.length.toLocaleString()} GPS point${points.length === 1 ? '' : 's'}${changes.length ? ' · ' + changes.join(' · ') : ' · About this track'}</summary>
             <small>GPS distance sums recorded segments. Gaps can make it differ from the workout distance. Ascent and descent ignore small elevation changes. Replay follows distance, skipping gaps.</small>
+            <small>Average pace and speed use workout distance and duration. Point speed and pace use a short GPS window. Heart rate shows the closest reading within 15 seconds. Missing values stay blank.</small>
+            <small>Street and EOX maps share your IP, site origin and visible area. Mapbox sees the server IP and area. Only the journal draws the track. Grid stops new requests. Choose Open routes offline in Training to start on the grid.</small>
         </details>
     </div>`;
 }
 
-function mount(panel, track, apple) {
-    panel.innerHTML = renderViewer(track, apple);
+function mount(panel, track, apple, heart, satelliteProvider) {
+    panel.innerHTML = renderViewer(track, apple, heart);
     const find = selector => panel.querySelector(selector);
     const canvas = find('canvas'), profile = find('.route-profile');
     const cursor = find('.route-cursor'), probe = find('.route-probe');
@@ -333,8 +355,10 @@ function mount(panel, track, apple) {
     }
 
     let view, frame = 0, selected = 0, streetMap, playing = 0;
-    const street = find('[data-streets]'), prompt = find('.street-prompt');
-    const streetStatus = find('.street-status'), credit = find('.route-credit');
+    const layers = panel.querySelectorAll('[data-layer]');
+    const streetStatus = find('.street-status');
+    const statusLabel = streetStatus.querySelector('span'), fallback = find('[data-fallback]');
+    let layer, plot = 'alt', chart = track;
     const location = find('[data-coords]'), reveal = find('[data-reveal]');
     const play = find('[data-play]');
     const project = p => ({x: view.x + p.x * view.scale, y: view.y + p.y * view.scale});
@@ -345,9 +369,10 @@ function mount(panel, track, apple) {
     function renderMap() {
         frame = 0;
         const status = drawMap(canvas, path, view, streetMap, track);
-        const message = status === 'error' ? 'Some streets are unavailable' :
-            status === 'loading' ? 'Loading streets…' : '';
-        if (streetStatus.textContent !== message) streetStatus.textContent = message;
+        const message = status === 'error' ? 'Some map tiles are unavailable' :
+            status === 'loading' ? 'Loading map…' : '';
+        if (statusLabel.textContent !== message) statusLabel.textContent = message;
+        fallback.hidden = layer !== 'mapbox' || status !== 'error';
         streetStatus.hidden = !message;
         const a = project(points[0]), b = project(points.at(-1));
         // A loop often ends at its start. Keep both symbols legible.
@@ -368,26 +393,56 @@ function mount(panel, track, apple) {
     function fit() {
         redraw(fitView(track, canvas.clientWidth, canvas.clientHeight));
     }
-    function toggleMap(enabled) {
+    function setLayer(name) {
+        if (name === 'satellite') name = satelliteProvider === 'mapbox' ? 'mapbox' : 'eox';
+        if (layer === name) return;
         streetMap?.destroy();
-        streetMap = enabled ? createStreetMap(track, () => redraw(view)) : null;
-        street.setAttribute('aria-pressed', String(enabled));
-        street.querySelector('span').textContent = enabled ? 'Hide streets' : 'Street map';
-        credit.hidden = !enabled;
-        prompt.hidden = true;
-        street.focus({preventScroll: true});
+        layer = name;
+        streetMap = name === 'grid' ? null : createStreetMap(track, () => redraw(view), name);
+        const satellite = name === 'mapbox' || name === 'eox';
+        for (const button of layers) button.setAttribute('aria-pressed', String(button.dataset.layer === (satellite ? 'satellite' : name)));
+        find('[data-osm]').hidden = name !== 'street';
+        find('[data-eox]').hidden = name !== 'eox';
+        find('[data-mapbox]').hidden = name !== 'mapbox';
+        find('.route-map').classList.toggle('satellite', satellite);
         redraw(view);
     }
-    street.onclick = () => {
-        if (streetMap || !prompt.hidden) return toggleMap(false);
-        prompt.hidden = false;
-        find('[data-enable]').focus({preventScroll: true});
+    fallback.onclick = () => setLayer('eox');
+    for (const btn of layers) btn.onclick = () => setLayer(btn.dataset.layer);
+    const plots = panel.querySelectorAll('[data-plot]');
+    find('.profile-options').hidden = !plots.length;
+    function chooseProfile(key) {
+        for (const btn of plots) btn.setAttribute('aria-pressed', String(btn.dataset.plot === key));
+        if (plot === key) return;
+        plot = key;
+        const series = points.map(p => ({fraction: p.fraction, gap: p.gap, alt: p[key]}));
+        let low = Infinity, high = -Infinity;
+        for (const p of series) {
+            if (!Number.isFinite(p.alt)) continue;
+            low = Math.min(low, p.alt);
+            high = Math.max(high, p.alt);
+        }
+        chart = {points: series, low, high};
+        const {line, area} = profilePaths(chart);
+        const paths = profile.querySelectorAll('path');
+        paths[0].setAttribute('d', area);
+        paths[1].setAttribute('d', line);
+        profile.classList.toggle('route-flat', !line);
+        profile.dataset.series = key;
+        const [title, label] = {alt:['Elevation profile',elevation],
+            hr:['Heart rate',pulseLabel], speed:['GPS speed',speedLabel]}[key];
+        find('.route-label h3').textContent = title;
+        find('.route-label small').textContent = label(low) + ' to ' + label(high);
+        inspect(selected, false);
+    }
+    for (const btn of plots) btn.onclick = () => chooseProfile(btn.dataset.plot);
+    for (const btn of panel.querySelectorAll('[data-split]')) btn.onclick = () => {
+        pause();
+        inspect(Number(btn.dataset.split));
+        const info = find('.route-info');
+        if (info.scrollHeight > info.clientHeight) info.scrollTop = 0;
+        else panel.closest('dialog').scrollTop = 0;
     };
-    find('[data-cancel]').onclick = () => toggleMap(false);
-    find('[data-enable]').onclick = () => toggleMap(true);
-    panel.closest('dialog').addEventListener('cancel', e => {
-        if (!prompt.hidden) { e.preventDefault(); toggleMap(false); }
-    });
     function inspect(index, follow = true) {
         if (index < 0) return;
         selected = index;
@@ -401,11 +456,16 @@ function mount(panel, track, apple) {
         find('[data-distance]').textContent = distance(p.d);
         find('[data-alt]').textContent = elevation(p.alt);
         find('[data-time]').textContent = time;
+        find('[data-speed]').textContent = speedLabel(p.speed);
+        find('[data-pace]').textContent = pace(p.speed);
+        find('[data-hr]').textContent = pulseLabel(p.hr);
         location.textContent = coords;
         cursor.style.left = (100 * p.fraction) + '%';
-        cursor.style.setProperty('--dot', (p.alt == null ? 50 : chartY(p, track)) + '%');
+        const value = p[plot];
+        cursor.classList.toggle('no-reading', value == null);
+        cursor.style.setProperty('--dot', (value == null ? 50 : chartY({alt:value}, chart)) + '%');
         profile.setAttribute('aria-valuenow', String(index + 1));
-        profile.setAttribute('aria-valuetext', [distance(p.d), time, p.alt == null ? 'no elevation' : elevation(p.alt), coords].filter(Boolean).join(', '));
+        profile.setAttribute('aria-valuetext', [distance(p.d), time, p.alt == null ? 'no elevation' : elevation(p.alt), p.speed == null ? '' : speedLabel(p.speed), p.hr == null ? '' : pulseLabel(p.hr), coords].filter(Boolean).join(', '));
         probe.hidden = false;
     }
     reveal.onclick = () => {
@@ -529,6 +589,8 @@ function mount(panel, track, apple) {
     };
 
     fit();
+    setLayer(privateRoutes() ? 'grid' : 'street');
+    if (plots.length) chooseProfile(plots[0].dataset.plot);
     inspect(0);
     probe.hidden = true;
     const observer = new ResizeObserver(() => {
@@ -562,8 +624,14 @@ export async function showRoute(apple) {
     document.body.append(modal);
     modal.showModal();
     try {
-        const {route} = await request('/api/apple/routes/' + encodeURIComponent(apple.route_id));
-        if (modal.open) dispose = mount(panel, prepareTrack(route), apple);
+        const {route, workout, heart_rate, satellite_provider} = await request('/api/apple/routes/' + encodeURIComponent(apple.route_id));
+        if (modal.open) {
+            const info = {...apple};
+            for (const [key, value] of Object.entries(workout || {})) {
+                if (value != null || key === 'source_name') info[key] = value;
+            }
+            dispose = mount(panel, prepareTrack(route), info, heart_rate, satellite_provider);
+        }
     } catch {
         if (modal.open) panel.innerHTML = '<p class="empty danger" role="alert">Could not open this GPS track. Close and try again.</p>';
     }

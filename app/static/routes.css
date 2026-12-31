@@ -1,4 +1,7 @@
 /* Scoped to the local GPS viewer so ordinary journal forms retain their layout. */
+.route-privacy {display:flex;flex-wrap:wrap;align-items:center;gap:5px 15px}
+.route-privacy label {font-weight:550;cursor:pointer;min-height:32px}
+.route-privacy small {font-size:.8rem}
 dialog.route-viewer {
     width:min(1140px,calc(100% - 32px));
     max-width:none;
@@ -12,7 +15,7 @@ dialog.route-viewer {
 }
 .route-head h2 {font-size:1.34rem}
 .route-panel:has(.route-map) {
-    display:grid;grid-template-columns:minmax(0,1fr) clamp(320px,32vw,388px);
+    display:grid;grid-template-columns:minmax(0,1fr) clamp(350px,34vw,404px);
 }
 .route-head>div {min-width:0;overflow-wrap:anywhere}
 .route-head small {margin-top:3px}
@@ -27,24 +30,37 @@ dialog.route-viewer {
 .route-map canvas {display:block;position:absolute;inset:0;width:100%;height:100%;cursor:grab}
 .route-map canvas:active {cursor:grabbing}
 .route-map canvas:focus-visible {outline-offset:-3px}
-.route-tools,.route-scale,.route-north,.street-toggle,.route-credit,.street-status {
+.route-tools,.route-scale,.route-north,.route-layers,.route-credit,.street-status {
     position:absolute;z-index:1;
     border:1px solid var(--line);
     background:var(--card);
     box-shadow:0 3px 12px #0001;
     border-radius:10px;
 }
-.street-toggle {top:12px;left:54px;min-height:44px;gap:7px;padding-inline:12px}
-.street-toggle[aria-pressed=true] {color:var(--accent)}
-.street-prompt {
-    position:absolute;z-index:2;top:12px;left:12px;width:min(322px,calc(100% - 24px));
-    display:grid;gap:10px;padding:16px;background:var(--card);border:1px solid var(--line);
-    border-radius:14px;box-shadow:0 15px 40px #0005;max-height:calc(100% - 24px);overflow:auto;
+.route-layers,.profile-options {display:flex;gap:2px;padding:3px}
+.route-layers {top:12px;left:54px}
+.profile-options {background:var(--bg);border-radius:10px;margin-bottom:11px}
+.profile-options:empty {display:none}
+.route-layers button,.profile-options button {
+    font-size:.87rem;min-height:37px;border:0;background:none;flex:auto;
+    padding:5px 11px;color:var(--muted);border-radius:7px;
 }
-.street-prompt .actions {justify-content:end}
+.route-layers button:hover,.profile-options button:hover {color:var(--text);background:var(--hover)}
+.route-layers button[aria-pressed=true],.profile-options button[aria-pressed=true] {
+    background:var(--wash);color:var(--accent);font-weight:600;
+}
 .route-credit,.street-status {padding:3px 8px;background:var(--card);font-size:.77rem}
 .route-credit {bottom:0;right:0;border-radius:7px 0 0;text-decoration:underline}
-.street-status {top:64px;left:12px;pointer-events:none}
+.satellite-credit {font-size:.74rem;max-width:100%;line-height:1.36;text-decoration:none}
+.satellite-credit a {display:inline-block;text-decoration:underline;white-space:nowrap}
+.satellite-credit[data-mapbox] {display:flex;align-items:center;gap:9px}
+.satellite-credit img {display:block}
+.satellite-credit span {display:flex;gap:0 7px;justify-content:flex-end;flex-wrap:wrap}
+.mapbox-preview {position:relative;max-width:512px;border-radius:10px;overflow:hidden}
+.mapbox-preview>img {display:block;width:100%}
+.route-map.satellite .route-scale {bottom:54px}
+.street-status button.link {margin-left:5px}
+.street-status {top:64px;left:12px;max-width:calc(100% - 85px)}
 .route-tools {top:12px;right:12px;display:grid}
 .route-tools button {
     width:44px;min-height:44px;padding:0;background:none;
@@ -93,8 +109,8 @@ dialog.route-viewer {
     border:2px solid var(--card);
 }
 .route-info {
-    padding:0 22px 12px;display:flex;flex-direction:column;justify-content:center;
-    min-width:0;overflow-wrap:anywhere;
+    padding:0 22px 12px;display:flex;flex-direction:column;justify-content:flex-start;
+    min-width:0;min-height:0;overflow-wrap:anywhere;
 }
 .route-summary {
     display:grid;grid-template-columns:1fr 1fr;gap:14px;
@@ -113,8 +129,8 @@ dialog.route-viewer {
     width:10px;height:13px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%);
 }
 .route-key button[data-play] .pause {clip-path:none;border-inline:3px solid currentColor;background:none}
-.route-values {display:grid;grid-template-columns:1fr .8fr 1.2fr;text-align:center;padding:12px 0 5px;border-top:1px solid var(--line)}
-.route-values>div+div {border-left:1px solid var(--line)}
+.route-values {display:grid;grid-template-columns:1fr 1fr 1.08fr;text-align:center;row-gap:12px;padding:12px 0 5px;border-top:1px solid var(--line)}
+.route-values>div:not(:nth-child(3n+1)) {border-left:1px solid var(--line)}
 .route-values strong {font-size:1.03rem;letter-spacing:-.03em;white-space:nowrap}
 .route-values [data-distance] {color:var(--purple)}
 .route-info small,.route-notes summary {font-size:.8rem}
@@ -140,12 +156,39 @@ dialog.route-viewer {
     width:2px;transform:translateX(-50%);background:var(--purple);
 }
 .route-cursor::after {position:absolute;top:var(--dot);left:50%;transform:translate(-50%,-50%)}
+.route-cursor.no-reading::after {display:none}
+.route-profile[data-series=hr] svg {color:var(--danger)}
+.route-profile[data-series=speed] svg {color:var(--blue)}
+.route-info>* {flex:none}
+.route-summary.route-more {grid-template-columns:1fr 1fr;border-top:1px solid var(--line);padding:14px 0;gap:10px}
+.route-summary.route-more strong {color:var(--text);font-size:1.15rem}
+.route-pulse {padding:14px 0;border-bottom:1px solid var(--line)}
+.pulse-values {display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+.pulse-values strong {font-size:1.06rem;letter-spacing:-.03em}
+.route-record,.route-splits {border-bottom:1px solid var(--line);font-size:.91rem}
+.route-record summary,.route-splits summary {padding:14px 0}
+.route-info details[open]>summary {margin-bottom:0}
+.route-record dl {margin:0 0 12px}
+.route-record .row {flex-wrap:nowrap;font-size:.84rem;gap:8px}
+.route-record .row+.row {margin-top:6px}
+.route-record dt {color:var(--muted)}
+.route-record dd {text-align:right;margin:0}
+.route-splits .scroll {margin:6px 0 12px;max-height:310px}
+.route-splits th {position:sticky;top:0;background:var(--card)}
+.route-splits :is(td,th) {padding:4px;font-size:.82rem}
+.route-splits button.link {min-height:36px}
+.route-notes small {padding-bottom:9px}
+@media(min-width:821px) and (min-height:541px) {
+    .route-panel:has(.route-map) {height:min(790px,calc(100dvh - 128px));grid-template-rows:minmax(0,1fr)}
+    .route-map {min-height:0}
+    .route-info {overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+}
 @media(max-width:820px) and (min-height:541px), (max-width:649px) {
     dialog.route-viewer {width:min(620px,calc(100% - 16px));max-height:calc(100dvh - 16px)}
     .route-panel:has(.route-map) {display:flex;flex-direction:column}
     .route-head {padding:10px 15px}
     .route-head h2 {font-size:1.13rem}
-    .route-map {min-height:clamp(224px,calc(100dvh - 480px),500px);border:none;border-bottom:1px solid var(--line)}
+    .route-map {min-height:clamp(248px,38dvh,490px);border:none;border-bottom:1px solid var(--line)}
     .route-info {padding:0 16px 5px}
     .route-summary {grid-template-columns:repeat(4,1fr);gap:4px;padding:12px 0}
     .route-summary strong {font-size:1.06rem;line-height:1.8}
@@ -158,13 +201,19 @@ dialog.route-viewer {
     .route-values {padding-block:8px 0}
     .route-notes summary {text-align:center;padding-block:6px}
 }
+@media(max-width:410px), (max-height:540px) and (max-width:750px) {
+    .route-layers {left:10px}
+    .route-north {display:none}
+    .route-map .route-layers button {padding-inline:9px}
+    .satellite-credit {font-size:.71rem;padding-inline:5px}
+}
 @media(max-width:374px) {
     .route-info {padding-inline:10px}
     .route-summary {padding-block:8px}
     .route-graph {padding-top:6px}
     .route-key {padding-block:2px}
     .route-values strong,.route-summary strong {font-size:.9rem}
-    .route-scale {bottom:22px}
+    .route-scale {bottom:27px}
     .route-label h3 {font-size:.92rem}
     .route-key button[data-play] {padding-inline:10px}
 }
@@ -174,7 +223,7 @@ dialog.route-viewer {
     .route-head>div {display:flex;align-items:center;gap:12px}
     .route-head h2 {font-size:1.06rem}
     .route-map {min-height:0}
-    .route-panel:has(.route-map) {height:calc(100dvh - 68px)}
+    .route-panel:has(.route-map) {height:calc(100dvh - 68px);grid-template-columns:minmax(0,1fr) 316px;grid-template-rows:minmax(0,1fr)}
     .route-info {overflow:auto;justify-content:flex-start;padding-inline:15px;overscroll-behavior:contain}
     .route-summary {gap:4px;padding-block:7px}
     .route-summary strong {font-size:1rem}

@@ -19,7 +19,7 @@ export function auditMarkup(report) {
     const repeats = series.reduce((n, r) => n + r.same, 0);
     return `<div class="audit-result">
         <p role="status"><b>${number(report.samples)} samples checked</b> · ${number(ids)} repeated IDs · ${number(repeats)} exact matches from the same source</p>
-        <small>Matches share the same time, measurement and value or sleep stage. Different IDs can represent separate readings. Nothing was changed.</small>
+        <small>Matches share the same time, measurement and value or sleep stage. Exact repeats from one source count once in daily summaries. Original readings stay available.</small>
         ${skipped ? `<p class="audit-warning">The webhook skipped ${number(skipped)} ${skipped === 1 ? 'record' : 'records'} since pairing. This check covers saved data only.</p>` : ''}
         <div class="scroll"><table aria-label="Health history checks">
             <thead><tr><th>Type</th><th>Days recorded</th><th>Days absent</th><th>Same source</th><th>Other sources</th></tr></thead>

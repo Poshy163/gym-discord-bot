@@ -1,6 +1,7 @@
 import {esc, icon, date, dateTime, fmt, localInput, request, configure, toast, dialog, confirmDelete, mutate} from './ui.js';
 import {renderFitness, workoutHistory} from './fitness.js';
 import {renderHealth} from './health.js';
+import {mapboxCredit} from './street-map.js';
 import {phonePanel} from './phone.js';
 
 const $ = s => document.querySelector(s);
@@ -179,6 +180,11 @@ function activity() {
   return `<section class="panel"><div class="row"><h2>Recent training</h2><a href="/training" class="link">Training ${icon('chevron')}</a></div>
     ${list.map(([t,title,source,symbol])=>`<div class="row list-item"><div class="actions">${mark(symbol,'var(--blue)')}<div><b>${esc(title)}</b><small>${date(t)}</small></div></div><span class="muted">${esc(source)}</span></div>`).join('') || '<div class="empty">Your latest workouts will appear here.</div>'}</section>`;
 }
+function weighInTime(row, index) {
+  const minute = r => Math.floor(Date.parse(r.recorded_at) / 60000);
+  const close = [data.weights[index-1],data.weights[index+1]].some(r=>r && minute(r)===minute(row));
+  return close ? fmt(row.recorded_at,{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit'}) : dateTime(row.recorded_at);
+}
 function historyPanel(full) {
   const total=data.weights.length, size=full ? 15 : 4;
   page = Math.min(page, Math.max(0,Math.ceil(total/size)-1));
@@ -188,7 +194,7 @@ function historyPanel(full) {
     ${full && rows.length ? `<div class="scroll"><table><thead><tr><th>Recorded</th><th>Weight</th><th>Change</th><th>Composition</th><th>Actions</th></tr></thead>
     <tbody>${rows.map((r,i)=>{
       const prev=data.weights[total-2-page*size-i], count=data.metrics.filter(m=>m.points.some(p=>p[0]===r.recorded_at)).length;
-      return `<tr><td>${dateTime(r.recorded_at)}</td><td>${r.weight_kg.toFixed(2)} kg</td>
+      return `<tr><td>${weighInTime(r,total-1-page*size-i)}</td><td>${r.weight_kg.toFixed(2)} kg</td>
         <td>${prev ? delta(r.weight_kg-prev.weight_kg)+' kg':'—'}</td>
         <td>${count ? `<button class="link" data-details="${r.id}">${count} ${count===1?'metric':'metrics'}</button>`:'—'}</td>
         <td>${r.phone ? '<a href="/health" class="link">iPhone</a>' :
@@ -197,7 +203,7 @@ function historyPanel(full) {
     }).join('')}</tbody></table></div>
     <div class="row"><small>${total} weigh-ins</small><div class="actions">
     <button id="prev" ${page===0?'disabled':''}>Newer</button><button id="next" ${(page+1)*size>=total?'disabled':''}>Older</button></div></div>` :
-    rows.map((r,i)=>`<div class="row list-item"><div><b>${r.weight_kg.toFixed(2)} kg</b><small>${dateTime(r.recorded_at)}</small></div>
+    rows.map((r,i)=>`<div class="row list-item"><div><b>${r.weight_kg.toFixed(2)} kg</b><small>${weighInTime(r,total-1-page*size-i)}</small></div>
       <span class="muted">${data.weights[total-i-2] ? delta(r.weight_kg-data.weights[total-i-2].weight_kg)+' kg' : '—'}</span></div>`).join('') || '<div class="empty">Your first weigh-in will appear here.</div>'}</section>`;
 }
 function exportWeights() {
@@ -348,12 +354,18 @@ async function settingsPage() {
   const s=data.scale;
   const config=await request('/api/settings');
   const items=config.groups.flatMap(g=>g.items);
+  const satellite = items.find(it=>it.key==='STRAVA_MAPBOX_TOKEN')?.is_set ?
+    `<div class="stack"><small>Strava map setting · ${esc(config.legacy_map_style)}<br>
+      Journal · Mapbox Satellite Streets. Preview loads one tile of Sydney Harbour using your account.</small>
+      <button id="test-mapbox">Preview Mapbox</button>
+      <div class="mapbox-preview" hidden>${mapboxCredit()}</div><small role="status" id="map-result"></small></div>` :
+    '<small>Satellite uses EOX imagery. Add a Mapbox token for more detail and road labels.</small>';
   const section = (title,groups)=>`<details class="panel"><summary>${esc(title)}</summary>${items.filter(it=>groups.includes(it.group)).map(it=>{
     let value = it.secret ? (it.is_set?'Configured':'Not set') : it.value || '—';
     if(it.kind==='bool') value=['1','true','on','yes','y'].includes(it.value.toLowerCase())?'Yes':'No';
     return `<div class="row list-item"><div><b>${esc(it.label)}</b><small>${esc(value)}${it.pinned?' · Environment':''}${it.pending?' · Pending':''}</small></div>
       ${it.editable&&!it.pinned?`<button class="link" data-setting="${it.key}">Edit</button>`:''}</div>`;
-  }).join('')}</details>`;
+  }).join('')}${groups.includes('strava') ? satellite : ''}</details>`;
   view.innerHTML=`<h1>Settings</h1><div class="grid"><div class="stack"><section class="panel stack">
     ${heading('Home Assistant','scale')}
     <div><strong>${s.disabled?'Paused':s.linked?'Scale connected':'Connect a scale'}</strong>
@@ -382,7 +394,7 @@ async function settingsPage() {
       <div class="actions"><button id="restart" class="${config.pending.length?'primary':''}">${config.pending.length?'Apply & restart bridge':'Restart bridge'}</button>
       ${config.worker.state==='running'?'<button id="stop">Stop bridge</button>':''}<button id="mapping-btn">Exercise names</button></div>
     </section>${section('Hevy feed & polling',['hevy'])}${section('Discord connection',['discord','admin'])}
-    ${section('Strava credentials',['strava'])}</div></div>`;
+    ${section('Strava & Mapbox',['strava'])}</div></div>`;
   phonePanel($('#iphone'), data.phone);
   if(location.hash==='#iphone') $('#iphone').scrollIntoView({block:'start'});
   const on=(id,cb)=>{const el=$('#'+id);if(el) el.onclick=async()=>{try{await cb(el);}catch(err){toast(err.message);}}};
@@ -398,6 +410,23 @@ async function settingsPage() {
     <small>Use at least 12 characters. Changing this signs out all devices. An environment password stays valid until removed.</small>`,
     async fields=>{await request('/api/password',fields);location.assign('/login');}));
   on('mapping-btn',equipment);
+  on('test-mapbox',async btn=>{
+    const output=$('#map-result'), preview=$('.mapbox-preview'), tile=new Image();
+    btn.disabled=true;
+    output.textContent='Loading a sample tile…';
+    tile.alt='Satellite Streets at Sydney Harbour';
+    tile.src='/api/maps/satellite/15/30147/19662';
+    try {
+      await tile.decode();
+      if(tile.naturalWidth!==512 || tile.naturalHeight!==512) throw new Error();
+      preview.prepend(tile);
+      preview.hidden=false;
+      btn.hidden=true;
+      output.textContent='Mapbox Satellite Streets is working.';
+    } catch {
+      output.textContent='Mapbox unavailable. Check your token, account and network. You can still select EOX on a route.';
+    } finally {btn.disabled=false;}
+  });
   for (const action of ['stop','restart']) on(action,async btn=>{
     btn.disabled=true;
     try {await request('/api/worker',{action});await load();toast('Hevy bridge '+(action==='stop'?'stopped':'restarting'));}
