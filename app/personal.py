@@ -10,7 +10,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
-from . import ha_client, personal_fitness, personal_health, tdee
+from . import ha_client, personal_apple, personal_fitness, personal_health, tdee
 from .db import Database
 
 OWNER = "personal_owner_v1"
@@ -125,7 +125,7 @@ def summary(db: Database, uid: int, tz) -> dict:
                     WHERE p.user_id=w.user_id AND p.workout_id=w.workout_id) AS max_heart_rate
             FROM apple_health_workout w
             LEFT JOIN apple_health_route r USING (user_id, workout_id)
-            WHERE w.user_id=? ORDER BY w.started_at DESC
+            WHERE w.user_id=? ORDER BY w.started_at DESC, w.received_at
         """, (uid,)):
             item = dict(row)
             item["has_route"] = item["route_id"] is not None
@@ -141,7 +141,7 @@ def summary(db: Database, uid: int, tz) -> dict:
         "maintenance": _maintenance(weights, fitness["meals"], tz),
         "hevy": {"linked": bool(hevy), "workouts": workouts,
                  "last_synced_at": hevy["last_synced_at"] if hevy else None},
-        "apple": apple,
+        "apple": personal_apple.merge_recordings(apple),
     }
 
 

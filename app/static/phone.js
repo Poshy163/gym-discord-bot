@@ -1,6 +1,22 @@
 import {dateTime, dialog, esc, icon, request, toast} from './ui.js';
 
 const api = '/api/apple/phone';
+const count = (n, noun) => `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`;
+
+function workoutStatus(state) {
+    const {linked_workouts: linked = 0, saved_routes: saved = 0, last_workout_batch: batch} = state;
+    if (!state.enabled && !linked && !saved) return '';
+    const missing = batch && !batch.with_routes && !batch.skipped_routes;
+    return `<div>
+        <strong>${count(linked, 'workout')} linked · ${count(saved, 'GPS track')} saved</strong>
+        ${batch ? `<small>Last workout batch · ${dateTime(batch.at)}</small>
+            <small>GPS included in ${batch.with_routes} of ${count(batch.workouts, 'workout')} · ${count(batch.saved_routes, 'track')} added or updated</small>
+            ${batch.skipped_routes ? `<small class="danger">${count(batch.skipped_routes, 'GPS track')} skipped in this batch.</small>` : ''}
+            ${batch.skipped_workouts ? `<small class="danger">${count(batch.skipped_workouts, 'workout')} skipped in this batch.</small>` : ''}
+            ${missing ? '<small>The phone sent no GPS tracks in this batch.</small>' : ''}` : ''}
+        ${state.enabled && ((linked && !saved) || batch?.skipped_routes) ? `<small>For outdoor workouts with recorded GPS, enable <b>Include GPS routes</b>, allow <b>Workout Routes</b> in Health and resend workouts from the original dates. Existing workouts can gain a track without being added twice.</small>` : ''}
+    </div>`;
+}
 
 function copyField(label, value, secret = false) {
     return `<div class="phone-field">
@@ -47,11 +63,12 @@ export function phonePanel(panel, state) {
         <span class="tag">${status}</span></div>
         <div><strong>Actually Free Health Data</strong>
         <small>Workouts, GPS routes, heart metrics, activity, sleep and weight stay in this journal.</small></div>
+        ${workoutStatus(state)}
         ${state.enabled ? `<div>
             <small>Last test · ${state.tested_at ? dateTime(state.tested_at) : 'No test yet'}</small>
             <small>Last upload · ${last ? dateTime(last.at) : 'No data yet'}</small>
-            ${last ? `<small>Last batch · ${last.accepted} new workouts · ${last.routes} routes · ${last.samples} new samples · ${last.duplicates + last.repeated_samples} existing</small>` : ''}
-            ${state.skipped ? `<p class="danger">${state.skipped} records or routes skipped since pairing. Check the source data before resending.</p>` : ''}
+            ${last ? `<small>${count(last.accepted ?? 0, 'new workout')} · ${count(last.samples ?? 0, 'new sample')} · ${(last.duplicates ?? 0) + (last.repeated_samples ?? 0)} existing</small>` : ''}
+            ${state.skipped ? `<p class="danger">${state.skipped} skipped since pairing${state.skipped_routes ? ', including ' + count(state.skipped_routes, 'GPS track') : ''}. Check the source data before resending.</p>` : ''}
             <button class="link" data-status>Check connection</button>
         </div>` : ''}
         ${copyField('Webhook URL', url)}
@@ -62,7 +79,7 @@ export function phonePanel(panel, state) {
         <button type="button" data-address>${state.url ? 'Change address' : 'Set HTTPS address'}</button></div>
         <details class="phone-guide"><summary>Set up the iPhone app</summary>
         <ol>
-        <li>Enable all nine types and <b>Include GPS routes</b> in Actually Free Health Data. Allow read access in Health.</li>
+        <li>Enable all nine types and <b>Include GPS routes</b> in Actually Free Health Data. Allow read access in Health, including <b>Workout Routes</b>.</li>
         <li>Choose <b>Destinations → Webhook</b>. Paste the URL above and set the <b>Authorization</b> header to the full value from Connect iPhone, including <b>Bearer</b>.</li>
         <li>Under <b>Send</b> select all types. Set <b>Send history from</b> to the start of your history. Use a batch size of 50 for routes.</li>
         <li>Tap <b>Send test</b>, then <b>Save</b> and <b>Sync now</b>. Allow local network access if asked.</li>

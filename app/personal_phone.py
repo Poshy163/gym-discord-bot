@@ -30,6 +30,13 @@ def _load(db: Database, uid: int) -> dict:
 
 def status(db: Database, uid: int) -> dict:
     state = _load(db, uid)
+    # Several HealthKit IDs can point to a single journal entry. Both counts
+    # use owner-prefixed indexes and never read or decompress GPS coordinates.
+    with db._conn() as conn:
+        linked, saved = conn.execute("""
+            SELECT (SELECT count(DISTINCT workout_id) FROM apple_health_phone_id WHERE user_id=?),
+                   (SELECT count(*) FROM apple_health_route WHERE user_id=?)
+        """, (uid, uid)).fetchone()
     return {
         "enabled": bool(state.get("digest")),
         "path": UPLOAD_PATH,
@@ -38,6 +45,10 @@ def status(db: Database, uid: int) -> dict:
         "created_at": state.get("created_at"),
         "tested_at": state.get("tested_at"),
         "last_sync": state.get("last_sync"),
+        "linked_workouts": linked,
+        "saved_routes": saved,
+        "last_workout_batch": state.get("last_workout_batch"),
+        "skipped_routes": state.get("skipped_routes", 0),
     }
 
 
@@ -89,7 +100,7 @@ def authorized(db: Database, uid: int, header: str) -> bool:
     return hmac.compare_digest(_digest(secret), _load(db, uid).get("digest", ""))
 
 
-def record(db: Database, uid: int, result: dict | None) -> None:
+def record(db: Database, uid: int, result: dict | None, *, workouts: list | None = None) -> None:
     """Store only aggregate feedback. A connectivity test never creates a workout."""
     state = _load(db, uid)
     if not state.get("digest"):
@@ -106,4 +117,18 @@ def record(db: Database, uid: int, result: dict | None) -> None:
             for name in ("accepted", "duplicates", "routes", "rejected", "rejected_routes",
                          "samples", "repeated_samples", "rejected_samples")
         }}
+        # A workout retry can include GPS without changing the saved track.
+        # Keep this separate from subsequent metrics-only and test uploads.
+        if workouts:
+            skipped = result.get("rejected_routes", 0)
+            state["skipped_routes"] = state.get("skipped_routes", 0) + skipped
+            state["last_workout_batch"] = {
+                "at": now,
+                "workouts": len(workouts),
+                "with_routes": sum(1 for row in workouts if isinstance(row, dict)
+                                   and isinstance(row.get("route"), list) and row["route"]),
+                "saved_routes": result.get("routes", 0),
+                "skipped_routes": skipped,
+                "skipped_workouts": result.get("rejected", 0),
+            }
     db.meta_set(_key(uid), json.dumps(state))

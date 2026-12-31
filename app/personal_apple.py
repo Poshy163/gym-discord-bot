@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -11,7 +12,7 @@ from .db import Database
 from .personal_routes import get_route
 from .personal_workouts import _sport
 
-__all__ = ["get_route", "import_phone"]
+__all__ = ["get_route", "import_phone", "merge_recordings"]
 
 MAX_WORKOUTS = 5_000
 SCHEMA = "open-health-export/v1"
@@ -96,11 +97,52 @@ def _activity_key(activity):
     }.get(name, _sport(name))
 
 
+def _same_recording(a, b):
+    """Check independently rounded summaries when the end timestamps differ.
+
+    Exact device and start second plus active duration, distance and energy
+    distinguish a paused workout from another activity near the same time.
+    """
+    return bool(
+        a["started_at"][:19] == b["started_at"][:19]
+        and a["source_name"] and a["source_name"] == b["source_name"]
+        and _activity_key(a["activity"]) == _activity_key(b["activity"])
+        and abs(a["duration_s"] - b["duration_s"]) <= 1
+        and a["distance_m"] and b["distance_m"]
+        and abs(a["distance_m"] - b["distance_m"]) <= 5.01
+        and a["active_kcal"] and b["active_kcal"]
+        and abs(a["active_kcal"] - b["active_kcal"]) <= 0.1
+    )
+
+
+def merge_recordings(rows):
+    """Combine earlier double imports for display without deleting source data."""
+    by_start = defaultdict(list)
+    for i, row in enumerate(rows):
+        by_start[row["started_at"][:19]].append(i)
+    hidden = set()
+    for group in by_start.values():
+        if len(group) != 2:
+            continue
+        i, j = group
+        if not _same_recording(rows[i], rows[j]):
+            continue
+        # The original summary comes first at an identical start. Keep its
+        # measurements and add heart metrics and GPS from the other record.
+        for key in ("avg_heart_rate", "max_heart_rate", "route_id"):
+            if rows[i].get(key) is None and rows[j].get(key) is not None:
+                rows[i][key] = rows[j][key]
+        rows[i]["has_route"] = "route_id" in rows[i]
+        hidden.add(j)
+    return [row for i, row in enumerate(rows) if i not in hidden]
+
+
 def _existing(conn, row):
     # UUID is stable across retries and label changes. Older Shortcut IDs
     # hashed the exact spelling of the supplied UUID, including its case.
     existing = conn.execute("""
-        SELECT workout_id, started_at, ended_at FROM apple_health_workout
+        SELECT workout_id, started_at, ended_at, activity, source_name,
+               duration_s, distance_m, active_kcal FROM apple_health_workout
         WHERE user_id=:owner AND workout_id IN (
             (SELECT workout_id FROM apple_health_phone_id
              WHERE user_id=:owner AND healthkit_hash=:healthkit_hash),
@@ -112,22 +154,29 @@ def _existing(conn, row):
     # Legacy XML and many Shortcuts had no stable UUID. Compare both UTC
     # seconds and sport so unrelated recordings don't share metrics or GPS.
     candidates = conn.execute("""
-        SELECT workout_id, started_at, ended_at, activity, EXISTS (
+        SELECT workout_id, started_at, ended_at, activity, source_name,
+               duration_s, distance_m, active_kcal, EXISTS (
             SELECT 1 FROM apple_health_phone_id p
             WHERE p.user_id=w.user_id AND p.workout_id=w.workout_id
         ) AS linked FROM apple_health_workout w
         WHERE user_id=:owner AND started_at >= :start AND started_at < :next_start
-           AND ended_at >= :end AND ended_at < :next_end
         ORDER BY received_at, workout_id
     """, row)
     sport = _activity_key(row["activity"])
     generic = []
+    rounded = []
     for candidate in candidates:
+        if not row["end"] <= candidate["ended_at"] < row["next_end"]:
+            if _same_recording(candidate, row):
+                rounded.append(candidate)
+            continue
         other = _activity_key(candidate["activity"])
         if other == sport:
             return candidate
         if not candidate["linked"] and other in ("workout", "exercise", "other"):
             generic.append(candidate)
+    if len(rounded) == 1:
+        return rounded[0]
     return generic[0] if len(generic) == 1 else None
 
 
@@ -137,7 +186,7 @@ def _store(conn, row, route) -> tuple[bool, bool]:
         # A UUID replay with unrelated dates must not attach another route.
         for key in ("started_at", "ended_at"):
             delta = datetime.fromisoformat(row[key]) - datetime.fromisoformat(existing[key])
-            if abs(delta.total_seconds()) > 1:
+            if abs(delta.total_seconds()) > 1 and not _same_recording(row, existing):
                 return False, False
         row["workout_id"] = existing["workout_id"]
         conn.execute("""

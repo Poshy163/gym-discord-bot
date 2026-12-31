@@ -121,6 +121,51 @@ def test_unrelated_simultaneous_sports_keep_separate_routes_and_measurements(db)
     assert get_route(db, 42, swim["route_id"]) == [swim_point]
 
 
+def _paused_pair(db):
+    old = apple_health.parse_workout({
+        "activity": "Cycling", "uuid": "historical", "duration_s": 3010,
+        "started_at": "2024-08-02T22:45:00Z", "ended_at": "2024-08-02T23:40:00Z",
+        "source_name": "Example Watch", "distance_m": 7345.6, "active_kcal": 210.42,
+    })
+    db.apple_health_add_workout(42, **asdict(old))
+    return _run(type="Cycling", source="Example Watch", durationMin=50.17,
+                activeKcal=210.4, distanceKm=7.35, avgHr=126, maxHr=153, route=[POINT])
+
+
+def test_paused_recording_matches_legacy_summary_despite_end_time_difference(db):
+    incoming = _paused_pair(db)
+    assert import_phone(db, 42, _page(incoming))["duplicates"] == 1
+    assert db.apple_health_count(42) == 1
+    ride, = _apple(db)
+    assert ride["active_kcal"] == 210.42 and ride["distance_m"] == 7345.6
+    assert ride["avg_heart_rate"] == 126 and ride["max_heart_rate"] == 153
+    assert get_route(db, 42, ride["route_id"]) == [POINT]
+
+
+def test_already_saved_pair_groups_on_read_and_retains_both_sources(db):
+    incoming = _paused_pair(db)
+    # Simulate a previous version that stored the incoming record separately.
+    import_phone(db, 42, _page(dict(incoming, source="Unrelated")))
+    assert len(_apple(db)) == 2
+    with db._conn() as conn:
+        conn.execute("UPDATE apple_health_workout SET source_name='Example Watch' WHERE user_id=42")
+    ride, = _apple(db)
+    assert ride["avg_heart_rate"] == 126 and ride["max_heart_rate"] == 153
+    assert get_route(db, 42, ride["route_id"]) == [POINT]
+    assert import_phone(db, 42, _page(incoming))["duplicates"] == 1
+    assert len(_apple(db)) == 1 and db.apple_health_count(42) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"source": "Other Watch"}, {"type": "Walking"}, {"durationMin": 42},
+    {"activeKcal": 55}, {"distanceKm": 1}, {"distanceKm": None}, {"activeKcal": None},
+])
+def test_different_end_needs_independent_corroboration(db, change):
+    incoming = _paused_pair(db)
+    assert import_phone(db, 42, _page({**incoming, **change}))["accepted"] == 1
+    assert len(_apple(db)) == 2
+
+
 @pytest.mark.parametrize(("old_label", "phone_label"), [
     ("Workout", "Running"),
     ("High Intensity Interval Training", "HIIT"),

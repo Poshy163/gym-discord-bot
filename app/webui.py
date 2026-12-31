@@ -622,7 +622,7 @@ def build_app(
                 return web.json_response({"ok": True, "test": True})
             result = await asyncio.to_thread(personal_health.ingest, db, uid, body)
             if phone:
-                personal_phone.record(db, uid, result)
+                personal_phone.record(db, uid, result, workouts=body.get("workouts"))
                 # AFHD retries a whole page on non-2xx. A permanently bad
                 # reading must not block the remaining types and later pages.
                 # Counts stay private and accumulate across subsequent pages.

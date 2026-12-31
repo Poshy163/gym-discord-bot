@@ -167,3 +167,75 @@ def test_tunnel_serves_only_the_authenticated_upload():
         finally:
             db.close()
     asyncio.run(run())
+
+
+def test_private_workout_status_counts_linked_summaries_and_tracks_by_owner(tmp_path):
+    async def run():
+        db = Database(tmp_path / "phone.sqlite3")
+        try:
+            async with TestClient(TestServer(_app(db))) as client:
+                await _login(client)
+                header = await _key(client)
+
+                async def upload(body):
+                    response = await client.post(UPLOAD, headers=header, json=body)
+                    assert response.status == 200
+                    # Upload-only clients never see journal counts, IDs or GPS.
+                    assert (await response.json()).keys() <= {"ok", "warning", "test"}
+                    reply = await client.get(SETTINGS)
+                    assert reply.headers["Cache-Control"] == "no-store"
+                    return await reply.json()
+
+                state = await upload(PROBE)
+                assert state["linked_workouts"] == state["saved_routes"] == 0
+                assert state["last_workout_batch"] is None
+
+                base = EXPORT["workouts"][0]
+                other = {**base, "id": "12fbf0fe-d715-4e5f-9038-80a0ed01631a",
+                         "start": "2025-01-02T00:00:00Z", "end": "2025-01-02T00:10:00Z"}
+                del other["route"]
+                empty = {**EXPORT, "workouts": [{**base, "route": []}, other]}
+                state = await upload(empty)
+                assert state["linked_workouts"] == 2 and state["saved_routes"] == 0
+                batch = state["last_workout_batch"]
+                assert (batch["workouts"], batch["with_routes"], batch["skipped_routes"]) == (2, 0, 0)
+
+                # One genuine route, one malformed nonempty track, one absent.
+                bad = {**other, "route": [{"lat": 999, "lon": 0, "t": other["start"]}]}
+                state = await upload({**EXPORT, "workouts": [base, bad, other]})
+                batch = state["last_workout_batch"]
+                assert batch == {"at": state["last_sync"]["at"], "workouts": 3,
+                                 "with_routes": 2, "saved_routes": 1, "skipped_routes": 1,
+                                 "skipped_workouts": 0}
+                assert state["linked_workouts"] == 2 and state["saved_routes"] == 1
+                assert state["skipped_routes"] == state["skipped"] == 1
+
+                # Metrics and connectivity checks leave workout feedback intact.
+                for body in ({"schema": EXPORT["schema"], "metrics": EXPORT["metrics"]},
+                             {**EXPORT, "workouts": []}, PROBE):
+                    state = await upload(body)
+                    assert state["last_workout_batch"] == batch
+                    assert state["last_sync"]["repeated_samples"] == 1
+                    assert state["skipped_routes"] == 1
+
+                # Another HealthKit UUID can refer to an already-linked entry.
+                with db._conn() as conn:
+                    conn.execute("""
+                        INSERT INTO apple_health_phone_id(user_id, healthkit_hash, workout_id)
+                        SELECT user_id, 'other-phone-hash', workout_id
+                        FROM apple_health_phone_id WHERE user_id=? LIMIT 1
+                    """, (personal.LOCAL,))
+                state = await upload(EXPORT)
+                assert state["linked_workouts"] == 2 and state["saved_routes"] == 1
+                replay = state["last_workout_batch"]
+                assert (replay["with_routes"], replay["saved_routes"], replay["skipped_routes"]) == (1, 0, 0)
+                assert (await (await client.get("/api/me")).json())["phone"] == state
+                assert "other-phone-hash" not in str(state)
+                assert base["id"] not in str(state) and "'lat':" not in str(state)
+                db.meta_set(personal.OWNER, "999")
+                other_state = await (await client.get(SETTINGS)).json()
+                assert other_state["linked_workouts"] == other_state["saved_routes"] == 0
+                assert other_state["last_workout_batch"] is None
+        finally:
+            db.close()
+    asyncio.run(run())
