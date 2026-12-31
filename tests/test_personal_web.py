@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from app import personal, webui
 from app.db import Database
+from app.parser import Lift
 from app.secretbox import SecretBox
 from app.settings_service import SettingsService
 
@@ -58,6 +59,26 @@ async def _log(client, action, *, expected=200, **data):
 
 def _points(data, metric):
     return next(row["points"] for row in data["metrics"] if row["key"] == metric)
+
+
+def test_legacy_lifts_are_counted_only_at_a_unique_hevy_start_without_relinking(db):
+    def workout(key):
+        db.hevy_mark_workout(OWNER, key)
+        db.hevy_record_shape(OWNER, key, None, "Strength", STAMP.isoformat().replace("+00:00", "Z"), None)
+
+    def counts():
+        return [w["same_time_lifts"] for w in personal.summary(db, OWNER, TZ)["hevy"]["workouts"]]
+
+    workout("old")
+    legacy = Lift("squat", 70, raw="hevy:Squat")
+    db.add_lifts(1, OWNER, "me", [legacy, legacy, Lift("squat", 80)], logged_at=STAMP)
+    db.add_lifts(1, OTHER, "other", [legacy], logged_at=STAMP)
+    db.add_lifts(1, OWNER, "me", [legacy], logged_at=STAMP, hevy_workout_id="linked")
+    db.add_lifts(1, OWNER, "me", [legacy], logged_at=STAMP + timedelta(seconds=1))
+    assert counts() == [2]
+    assert db.hevy_get_import(OWNER, "old")["lifts_linked"] is None
+    workout("second")
+    assert counts() == [None, None]
 
 
 def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):

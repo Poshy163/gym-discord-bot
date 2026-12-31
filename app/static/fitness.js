@@ -180,7 +180,11 @@ export function workoutHistory(data) {
         const details = [...new Set([apple?.activity || strava?.activity, strava?.title, apple?.source_name]
             .filter(s => s && s !== name && s !== 'Workout' && !Object.keys(ref).some(k =>
                 sourceLabels[k].toLowerCase() === s.toLowerCase())))];
-        if (hevy) details.push(hevy.lifts_linked + (hevy.lifts_linked === 1 ? ' lift' : ' lifts'));
+        if (hevy) {
+            const count = hevy.lifts_linked ?? hevy.same_time_lifts;
+            const note = hevy.lifts_linked == null ? ' at this time' : '';
+            details.push(count == null ? 'Lift count unavailable' : count + (count === 1 ? ' lift' : ' lifts') + note);
+        }
         return {ref, start, source, name, details, apple, hevy, strava, cardio};
     }).sort((a, b) => (Date.parse(b.start) || 0) - (Date.parse(a.start) || 0));
 }

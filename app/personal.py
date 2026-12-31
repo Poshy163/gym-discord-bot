@@ -98,11 +98,24 @@ def summary(db: Database, uid: int, tz) -> dict:
     } for m in ha_client.METRICS if m.key != "weight"]
     hevy = db.hevy_get(uid)
     with db._conn() as c:
+        # Legacy lifts have a Hevy marker but no workout ID. Report a
+        # same-time count only for a unique start, never as a durable link.
         workouts = [dict(row) for row in c.execute("""
-            SELECT title, started_at, lifts_linked FROM hevy_imported
-            WHERE user_id=? AND retracted_at IS NULL AND started_at IS NOT NULL
-            ORDER BY started_at DESC
-        """, (uid,))]
+            WITH legacy AS (
+                SELECT julianday(logged_at) AS stamp, count(*) AS n FROM lifts
+                WHERE user_id=:owner AND hevy_workout_id IS NULL AND raw LIKE 'hevy:%'
+                GROUP BY stamp
+            )
+            SELECT h.title, h.started_at, h.lifts_linked,
+                   CASE WHEN h.lifts_linked IS NULL AND legacy.n IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM hevy_imported other WHERE other.user_id=h.user_id
+                           AND other.workout_id<>h.workout_id AND julianday(other.started_at)=legacy.stamp
+                       ) THEN legacy.n END AS same_time_lifts
+            FROM hevy_imported h LEFT JOIN legacy ON legacy.stamp=julianday(h.started_at)
+            WHERE h.user_id=:owner AND h.retracted_at IS NULL AND h.started_at IS NOT NULL
+            ORDER BY h.started_at DESC
+        """, {"owner": uid})]
         apple = [dict(row) for row in c.execute("""
             SELECT activity, started_at, ended_at, duration_s, distance_m, active_kcal,
                    avg_heart_rate, source_name

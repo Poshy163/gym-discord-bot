@@ -35,3 +35,12 @@ test('history retains original metrics, source labels and editable cardio indice
     assert.equal(history[1].ref.cardio, 1);
     assert.equal(history[2].ref.cardio, 0);
 });
+
+test('legacy same-time sets are distinguished from linked sets, zero and unknown counts', () => {
+    const rows = [{lifts_linked:null, same_time_lifts:3}, {lifts_linked:null}, {lifts_linked:0}];
+    const history = workoutHistory({
+        hevy:{workouts:rows}, apple:[], strava:{workouts:[]}, cardio:[],
+        workout_groups:rows.map((_, hevy) => ({hevy})),
+    });
+    assert.deepEqual(history.map(w => w.details[0]), ['3 lifts at this time', 'Lift count unavailable', '0 lifts']);
+});
