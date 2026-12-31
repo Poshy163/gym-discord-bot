@@ -95,11 +95,25 @@ def test_phone_scale_overlap_ties_and_repeated_readings_are_expected(db):
     assert result["Saved weigh-ins"]["count"] == 1
     phone = result["Phone weights"]
     assert phone["count"] == 7 and phone["review"] == []
-    assert "3" in phone["detail"] and "2" in phone["detail"]
+    assert "2 phone-only sessions · 3 matched saved weigh-ins · 2 grouped" in phone["detail"]
+    data["weights"][0]["weight_kg"] += 1
+    issues = _report(db, data)["Phone weights"]["review"]
+    assert len(issues) == 1 and "differs" in issues[0]
     # A stale view without one of the two expected phone sessions is reviewable.
     data["weights"] = data["weights"][1:]
     issues = _report(db, data)["Phone weights"]["review"]
     assert len(issues) == 1 and "missing" in issues[0]
+
+
+def test_an_undated_orphan_does_not_hide_other_checks(db):
+    with db._conn() as conn:
+        conn.execute("""
+            INSERT INTO body_metrics (user_id, guild_id, metric, value, recorded_at)
+            VALUES (?, 0, ?, ?, ?)
+        """, (OWNER, PRIVATE, 12.345, PRIVATE))
+    result = _report(db)["Body composition"]
+    assert result["count"] == 1 and "1 unlinked reading" in result["detail"]
+    assert len(result["review"]) == 1 and "Undated" in result["review"][0]
 
 
 def test_nutrition_checks_meal_pairs_and_matches_notes_without_displaying_them(db):
