@@ -1,5 +1,7 @@
 """Synthetic Actually Free Health Data pages, daily totals and source overlap."""
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -57,6 +59,46 @@ def _workout():
     return {"id": "FA989638-2ACF-4EF7-BAB7-A61D689D4149", "type": "Running",
             "start": MORNING, "end": DAY + "T08:30:00Z", "durationMin": 30,
             "activeKcal": 200, "route": [{"t": MORNING, "lat": 10, "lon": 10}]}
+
+
+def test_wal_reports_read_committed_samples_during_an_import_then_catch_up(tmp_path):
+    path = tmp_path / "health #1.sqlite3"
+    history = health.DailyHistory()
+    with (closing(Database(path, busy_timeout_ms=100)) as journal,
+          closing(sqlite3.connect(path, timeout=0.1)) as writer):
+        health.ingest(journal, OWNER, _page(_series("step_count", _sample(1, 100))))
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("""
+            INSERT INTO phone_health_sample (user_id, sample_id, kind, started, anchor, quantity, source)
+            SELECT user_id, ?, kind, started + 60, anchor + 60, 25, source FROM phone_health_sample
+        """, (UUID(int=2).bytes,))
+
+        def check_reports(count, steps):
+            assert personal_coverage.inventory(journal, OWNER, UTC)["samples"] == count
+            assert history.read(journal, OWNER, UTC) == {
+                "samples": count, "days": [{"date": DAY, "steps": steps}],
+            }
+
+        check_reports(1, 100)
+        writer.commit()
+        check_reports(2, 125)
+
+
+def test_read_only_snapshot_keeps_one_view_of_an_external_commit(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    with (closing(Database(path)) as journal,
+          closing(Database(path, migrate=False, busy_timeout_ms=100)) as writer):
+        health.ingest(journal, OWNER, _page(_series("heart_rate", _sample(1, 70))))
+        query = "SELECT count(*) AS n FROM phone_health_sample"
+        with journal._read_snapshot() as snapshot:
+            assert snapshot.execute(query).fetchone()["n"] == 1
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                snapshot.execute("UPDATE phone_health_sample SET quantity=0")
+            health.ingest(writer, OWNER, _page(_series("heart_rate", _sample(2, 90))))
+            assert snapshot.execute(query).fetchone()["n"] == 1
+        with journal._read_snapshot() as fresh:
+            assert fresh.execute(query).fetchone()["n"] == 2
 
 
 def test_import_coverage_counts_ids_across_replays_and_date_boundaries(db):

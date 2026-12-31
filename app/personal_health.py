@@ -247,48 +247,42 @@ class DailyHistory:
         self.key = None
 
     def read(self, db, uid, tz):
-        with self.lock:
+        with self.lock, db._read_snapshot() as conn:
             if self.key != (uid, str(tz)):
                 self.key, self.days, self.latest = (uid, str(tz)), {}, 0
                 self.carry_from = {}
             dirty = set()
             cursor = self.latest
-            # Immutable samples have increasing rowids. Keep each DB lock brief
-            # even when the first sync includes years of heart-rate samples.
-            while True:
-                with db._conn() as conn:
-                    batch = conn.execute("""
-                        SELECT rowid, anchor, kind, ended FROM phone_health_sample
-                        WHERE rowid>? AND user_id=? ORDER BY rowid LIMIT 10000
-                    """, (cursor, uid)).fetchall()
-                if not batch:
-                    break
-                cursor = batch[-1][0]
-                for _, anchor, kind, end in batch:
-                    day = datetime.fromtimestamp(anchor, tz).date()
+            # A rowid range scans only new samples. The user/time index can
+            # otherwise cause a full sort of millions of rows on every page.
+            changes = conn.execute("""
+                SELECT rowid, anchor, kind, ended FROM phone_health_sample NOT INDEXED
+                WHERE rowid>? AND user_id=? ORDER BY rowid
+            """, (cursor, uid))
+            for cursor, anchor, kind, end in changes:
+                day = datetime.fromtimestamp(anchor, tz).date()
+                dirty.add(day)
+                if kind not in ADDITIVE or end is None:
+                    continue
+                # Store one lower bound per affected date, never raw samples.
+                # A later Watch reading may change the phone's contribution.
+                last = datetime.fromtimestamp(end, tz).date()
+                while day < last:
+                    day += timedelta(days=1)
+                    if _bounds(day, tz)[0] >= end:
+                        break
+                    self.carry_from[day] = min(anchor, self.carry_from.get(day, anchor))
                     dirty.add(day)
-                    if kind not in ADDITIVE or end is None:
-                        continue
-                    # Store one lower bound per affected date, never raw samples.
-                    # A later Watch reading may change the phone's contribution.
-                    last = datetime.fromtimestamp(end, tz).date()
-                    while day < last:
-                        day += timedelta(days=1)
-                        if _bounds(day, tz)[0] >= end:
-                            break
-                        self.carry_from[day] = min(anchor, self.carry_from.get(day, anchor))
-                        dirty.add(day)
-            for day in dirty:
+            for day in sorted(dirty):
                 bounds = _bounds(day, tz)
-                with db._conn() as conn:
-                    rows = conn.execute("SELECT * " + _RANGE + " ORDER BY started, rowid",
-                                        (uid, *bounds)).fetchall()
-                    # A spanning sample counts once, on the date of its start.
-                    count = len(rows)
-                    if day in self.carry_from:
-                        previous = conn.execute("SELECT * " + _RANGE + " AND ended>?",
-                                                (uid, self.carry_from[day], bounds[0], bounds[0]))
-                        rows.extend(r for r in previous if r["kind"] in ADDITIVE)
+                rows = conn.execute("SELECT * " + _RANGE + " ORDER BY started, rowid",
+                                    (uid, *bounds)).fetchall()
+                # A spanning sample counts once, on the date of its start.
+                count = len(rows)
+                if day in self.carry_from:
+                    previous = conn.execute("SELECT * " + _RANGE + " AND ended>?",
+                                            (uid, self.carry_from[day], bounds[0], bounds[0]))
+                    rows.extend(r for r in previous if r["kind"] in ADDITIVE)
                 self.days[day] = _daily(day, rows, bounds), count
             self.latest = cursor
             return {"days": [self.days[d][0] for d in sorted(self.days)],

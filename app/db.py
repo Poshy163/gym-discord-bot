@@ -1801,6 +1801,23 @@ class Database:
             conn.close()
 
     @contextmanager
+    def _read_snapshot(self):
+        """Read a consistent report without reserving SQLite's writer lock."""
+        if self.path in (":memory:", ""):
+            # An in-memory or temporary database belongs to its connection.
+            with self._lock:
+                yield self._connection
+            return
+        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def _conn(self):
         """Yield the shared connection inside an immediate transaction.
 

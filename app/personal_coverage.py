@@ -7,9 +7,7 @@ from .personal_health import METRICS, SLEEP
 
 
 def inventory(db, uid, tz):
-    # Capture a high-water mark first. Never hold the shared DB transaction
-    # while counting an entire multi-million-row journal.
-    with db._conn() as conn:
+    with db._read_snapshot() as conn:
         end = conn.execute("SELECT coalesce(max(rowid), 0) FROM phone_health_sample").fetchone()[0]
         linked, identities, tracks, earliest, latest = conn.execute("""
             SELECT count(DISTINCT p.workout_id), count(*), count(DISTINCT r.route_id),
@@ -19,16 +17,8 @@ def inventory(db, uid, tz):
              WHERE p.user_id=?
         """, (uid,)).fetchone()
 
-    def day(value):
-        if value is None:
-            return None
-        dt = (datetime.fromisoformat(value).astimezone(tz) if isinstance(value, str)
-              else datetime.fromtimestamp(value, tz))
-        return dt.date().isoformat()
-
-    totals = {}
-    for start in range(0, end, 20000):
-        with db._conn() as conn:
+        totals = {}
+        for start in range(0, end, 20000):
             # Use bounded rowid ranges instead of following random UUIDs
             # through the unique sample index to look up every timestamp.
             rows = conn.execute("""
@@ -36,9 +26,16 @@ def inventory(db, uid, tz):
                 FROM phone_health_sample NOT INDEXED
                 WHERE rowid>? AND rowid<=? AND user_id=? GROUP BY kind
             """, (start, min(start + 20000, end), uid)).fetchall()
-        for kind, count, first, last in rows:
-            n, lo, hi = totals.get(kind, (0, first, last))
-            totals[kind] = n + count, min(lo, first), max(hi, last)
+            for kind, count, first, last in rows:
+                n, lo, hi = totals.get(kind, (0, first, last))
+                totals[kind] = n + count, min(lo, first), max(hi, last)
+
+    def day(value):
+        if value is None:
+            return None
+        dt = (datetime.fromisoformat(value).astimezone(tz) if isinstance(value, str)
+              else datetime.fromtimestamp(value, tz))
+        return dt.date().isoformat()
 
     series = [{"label": "Workouts", "count": linked, "first": day(earliest), "last": day(latest)}]
     for kind in (*METRICS, SLEEP):
