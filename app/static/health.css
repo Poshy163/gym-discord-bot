@@ -2,6 +2,10 @@
 .health-page button:disabled {cursor:default}
 .panel.health-coverage {padding-block:12px}
 .health-coverage summary {font-size:.94rem}
+.health-coverage [data-gap-count] {color:var(--amber)}
+.health-coverage [data-gaps]:not(:empty) {margin-bottom:16px}
+.health-gap {border-left:3px solid var(--amber);padding:4px 0 4px 12px;margin:12px 0;flex-wrap:wrap}
+.health-gap small {display:block;margin-top:4px}
 .health-coverage td:nth-child(n+2),.health-coverage th:nth-child(n+2) {text-align:right}
 .health-coverage p {margin:12px 0 4px}
 .health-empty {min-height:310px;justify-items:center}

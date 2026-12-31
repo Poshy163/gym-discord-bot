@@ -99,6 +99,11 @@ a metric in **Health** to see the trend and inspect original readings.
 Open **Import coverage** to check the stored counts and earliest and latest
 record dates for each type. These counts span deliveries and exclude repeat
 IDs. They can differ from the phone log, which lists one sync at a time.
+After the daily totals load, the panel flags seven or more consecutive days
+without steps, heart rate or active energy when both other metrics are
+present every day and the missing type has been recorded elsewhere.
+Check the dates against the phone before assuming a sync failure. **Sync now**
+continues from the last delivered batch. Reload Health to recheck.
 Routes with a GPS length more than 10% above or below the reported distance
 show the difference for review. Both values remain unchanged.
 

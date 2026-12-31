@@ -218,6 +218,48 @@ export function sampleLoader(panel) {
     };
 }
 
+// Compare the three regularly sampled streams. A calendar break or a day
+// without both comparison signals can indicate time away from the Watch.
+// Never assume a missing reading was zero, or that a break proves data loss.
+const regular = ['active_kcal', 'heart_rate', 'steps'];
+export function coverageGaps(days) {
+    const gaps = [];
+    for (const key of regular) {
+        if (!days.some(day => present(day[key]))) continue;
+        const other = regular.filter(k => k !== key);
+        let run;
+        for (const day of days) {
+            if (present(day[key]) || !other.every(k => present(day[k]))) {
+                run = null;
+                continue;
+            }
+            if (!run || Date.parse(day.date) - Date.parse(run.last) !== DAY) {
+                run = {key, first: day.date, length: 0};
+            }
+            run.last = day.date;
+            if (++run.length === 7) gaps.push(run);
+        }
+    }
+    return gaps.sort((a, b) => b.length - a.length);
+}
+
+function showGaps(inventory, days, inspect) {
+    const gaps = coverageGaps(days);
+    if (!gaps.length) return;
+    const name = key => key === 'heart_rate' ? 'Heart rate' : metrics[key][0];
+    inventory.querySelector('[data-gap-count]').textContent =
+        ` · ${gaps.length} ${gaps.length === 1 ? 'gap' : 'gaps'} to check`;
+    const panel = inventory.querySelector('[data-gaps]');
+    panel.innerHTML = gaps.map(({key, first, last, length}, i) => `
+        <div class="row health-gap">
+            <div><strong>${name(key)} · ${number(length)} days without readings</strong>
+                <small>${dayLabel(first)} – ${dayLabel(last)} · ${regular.filter(k => k !== key).map(name).join(' and ').toLowerCase()} recorded every day</small>
+            </div>
+            <button data-gap="${i}">View first day</button>
+        </div>`).join('') + '<small>Check these dates in Apple Health. If readings are there, use Sync now in Actually Free Health Data and reload this page.</small>';
+    for (const btn of panel.querySelectorAll('button')) btn.onclick = () => inspect(gaps[btn.dataset.gap]);
+}
+
 export function coverageTable(report) {
     const date = value => value ? dayLabel(value) : '—';
     return `<div class="scroll"><table aria-label="Stored iPhone data">
@@ -233,8 +275,12 @@ export async function renderHealth(view, data) {
     view.innerHTML = `<div class="row"><div><h1>Health</h1><small data-count></small></div>
         <div class="actions"><a class="button primary" href="/settings#iphone">${icon('settings')} iPhone sync</a>
             <button data-import>${icon('upload')} Import JSON</button></div></div>
-        <details class="panel health-coverage"><summary>Import coverage</summary><div data-coverage></div></details>
-        <div class="stack health-page"><div class="panel empty" role="status">Opening daily readings…</div></div>`;
+        <details class="panel health-coverage">
+            <summary><span>Import coverage</span><span data-gap-count aria-live="polite"></span></summary>
+            <div data-gaps></div><div data-coverage></div>
+        </details>
+        <div class="stack health-page"><div class="panel empty" role="status">Opening daily readings…
+            <small>The first calculation after a restart can take a minute or two for large histories.</small></div></div>`;
     view.querySelector('[data-import]').onclick = () => importApple();
     const inventory = view.querySelector('.health-coverage');
     inventory.ontoggle = async () => {
@@ -359,4 +405,10 @@ export async function renderHealth(view, data) {
         drawTrend();
     };
     display(last);
+    showGaps(inventory, days, ({key, first}) => {
+        metric = key;
+        display(first);
+        date.focus({preventScroll: true});
+        find('.health-nav').scrollIntoView({block: 'start'});
+    });
 }

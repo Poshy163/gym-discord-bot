@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
+    coverageGaps, coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
 } from '../app/static/health.js';
 
 const history = [
@@ -23,6 +23,38 @@ test('coverage includes zero counts, stored date ranges and separate workout IDs
     assert.match(markup, /15 Jan 2024/);
     assert.match(markup, /30 Sept? 2026/);
     assert.doesNotMatch(markup, /1970|undefined|Invalid Date/);
+});
+
+const dailyStream = n => Array.from({length: n}, (_, i) => ({
+    date: new Date(Date.UTC(2020, 1, 25 + i)).toISOString().slice(0, 10),
+    steps: 0, heart_rate: 70, active_kcal: i === 0 ? 200 : null,
+}));
+
+test('gap checks catch internal holes across leap day even when both endpoints are current', () => {
+    const days = dailyStream(32);
+    days[10].active_kcal = 0;
+    days[31].active_kcal = 30;
+    assert.deepEqual(coverageGaps(days), [
+        {key: 'active_kcal', first: days[11].date, last: days[30].date, length: 20},
+        {key: 'active_kcal', first: '2020-02-26', last: '2020-03-05', length: 9},
+    ]);
+    for (const day of days) day.active_kcal ??= 10;
+    assert.deepEqual(coverageGaps(days), []);
+});
+
+test('a missing week needs both comparison readings on seven consecutive calendar days', () => {
+    assert.deepEqual(coverageGaps(dailyStream(7)), []);
+    assert.equal(coverageGaps(dailyStream(8))[0].length, 7);
+    const days = dailyStream(14);
+    days[7].steps = null;
+    assert.deepEqual(coverageGaps(days), []);
+    days.splice(7, 1);
+    assert.deepEqual(coverageGaps(days), []);
+    assert.deepEqual(coverageGaps(dailyStream(28).slice(1)), []);
+    for (const key of ['steps', 'heart_rate']) {
+        const sample = dailyStream(9).map((d, i) => ({...d, active_kcal: 50, [key]: i ? null : 80}));
+        assert.equal(coverageGaps(sample)[0].key, key);
+    }
 });
 
 test('seven calendar days end at the selected day across the DST boundary', () => {
