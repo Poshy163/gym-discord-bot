@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!requirements.txt
+!app/
+!app/**
+app/**/__pycache__/
+app/**/*.pyc
+app/**/*.sqlite3*
+app/**/.secret_key
+app/**/.env

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101214">
+  <title>Gym Journal</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to content</a>
+  <aside>
+    <a href="/overview" class="brand"><img src="/logo.svg" width="36" height="36" alt="">Gym Journal</a>
+    <nav aria-label="Dashboard sections">
+      <a href="/overview" data-icon="home">Overview</a>
+      <a href="/weight" data-icon="scale">Weight</a>
+      <a href="/training" data-icon="dumbbell">Training</a>
+      <a href="/nutrition" data-icon="apple">Nutrition</a>
+      <a href="/settings" data-icon="settings">Settings</a>
+    </nav>
+    <div class="identity">
+      <div id="avatar"></div><div><strong id="owner">My profile</strong><small>Personal journal</small></div>
+      <form method="post" action="/logout"><button class="icon" data-icon="exit" aria-label="Sign out" title="Sign out"></button></form>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="row">
+      <span id="day"></span>
+      <div class="actions">
+        <span class="status" id="status"></span>
+        <button class="icon" id="refresh" data-icon="refresh" title="Refresh journal" aria-label="Refresh journal"></button>
+        <button class="icon" id="theme" data-icon="sun" title="Change theme" aria-label="Change theme"></button>
+      </div>
+    </header>
+    <main id="view" tabindex="-1" aria-busy="true"><p class="muted">Opening your journal…</p></main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

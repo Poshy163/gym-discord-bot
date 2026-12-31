@@ -928,7 +928,8 @@ def test_a_newer_live_reading_is_not_merged_into_an_older_history_entry(
     one — and drops the weigh-in itself."""
     uid = _user()
     _bot_db.ha_link(uid, GUILD, "ahead")
-    entries = [_entry(30, 106.3, "logged")]
+    # Keep distinct sessions outside the inclusive 30-minute bounce window.
+    entries = [_entry(35, 106.3, "logged")]
     states = _scale_state(entries, current="106.9", prefix="ahead")
     # Make the live state unambiguously newer than the logged entry.
     states[0]["last_changed"] = datetime.now(timezone.utc).isoformat()
@@ -1059,7 +1060,8 @@ def test_unlink_then_relink_does_not_duplicate_weigh_ins(monkeypatch):
     re-import weigh-ins that are still inside the backfill window."""
     uid = _user()
     _bot_db.ha_link(uid, GUILD, "stable")
-    entries = [_entry(60, 100.0, "m1"), _entry(30, 100.5, "m2")]
+    # The replay check must start with two distinct scale sessions.
+    entries = [_entry(65, 100.0, "m1"), _entry(30, 100.5, "m2")]
     states = _scale_state(entries, current="100.5", prefix="stable")
     _sync(uid, states, monkeypatch)
     assert len(_bot_db.bodyweight_history(GUILD, uid)) == 2

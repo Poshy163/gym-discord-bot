@@ -511,15 +511,17 @@ def get_activities_since(
     per_page: int = 100,
     *,
     page: int = 1,
+    api_base: str | None = None,
 ) -> list[StravaActivity]:
     """List the athlete's activities started after ``after_epoch`` (one page).
 
     Used for the weekly recap. ``per_page`` caps the count — a week of training
-    comfortably fits in one page for normal users.
+    comfortably fits in one page for normal users. A dashboard can supply
+    its resolved STRAVA_API_BASE without mutating process-wide settings.
     """
     _require_requests()
     r = requests.get(
-        f"{API_BASE}/athlete/activities",
+        f"{api_base or API_BASE}/athlete/activities",
         headers={
             "Authorization": f"Bearer {access_token}",
             "User-Agent": USER_AGENT,

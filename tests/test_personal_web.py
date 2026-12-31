@@ -1,0 +1,281 @@
+"""Authenticated weight journal and migration from the old operator dashboard."""
+
+import asyncio
+import hashlib
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from app import personal, webui
+from app.db import Database
+from app.secretbox import SecretBox
+from app.settings_service import SettingsService
+
+OWNER = 998877665544332211
+OTHER = 887766554433221100
+STAMP = datetime(2024, 7, 1, 7, 25, 0, 123456, tzinfo=timezone.utc)
+TZ = ZoneInfo("Australia/Adelaide")
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+    database = Database(tmp_path / "journal.sqlite3")
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+@asynccontextmanager
+async def _client(db, *, login=True, options=None):
+    settings = SettingsService(db, SecretBox.open_at(":memory:"), options or {})
+    assert not settings.current()["DISCORD_TOKEN"]
+    app = webui.build_app(db=db, password="test", settings=settings, display_tz=TZ)
+    async with TestClient(TestServer(app)) as client:
+        if login:
+            response = await client.post("/login", data={"password": "test"}, allow_redirects=False)
+            assert response.status == 302
+        yield client
+
+
+async def _me(client):
+    response = await client.get("/api/me")
+    assert response.status == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    return await response.json()
+
+
+async def _log(client, action, *, expected=200, **data):
+    response = await client.post("/api/log", json={"action": action, **data})
+    assert response.status == expected, (action, data, await response.text())
+    if expected == 200:
+        assert (await response.json())["ok"] is True
+
+
+def _points(data, metric):
+    return next(row["points"] for row in data["metrics"] if row["key"] == metric)
+
+
+def test_fresh_journal_needs_no_discord_token_guild_or_worker(db):
+    async def run():
+        async with _client(db) as client:
+            assert (await client.get("/healthz")).status == 200
+            assert (await client.get("/weight")).status == 200
+            assert personal.owner_id(db) == personal.LOCAL
+            empty = await _me(client)
+            assert empty["weights"] == [] and empty["goal"] is None
+            assert empty["worker"] == "not_configured"
+            assert not empty["scale"]["linked"] and not empty["hevy"]["linked"]
+            assert "chat" not in empty["maintenance"]["reason"]
+            await _log(client, "rename", name="  Local profile  ")
+            await _log(client, "weight", weight_kg=75.25, metrics={
+                "body_fat_pct": 18.3, "muscle_mass_kg": 52.41, "bmi": "",
+            })
+            await _log(client, "weight_goal", target_kg=72.5)
+        # Rebuild the web app to check that identity and data are persisted.
+        async with _client(db) as client:
+            data = await _me(client)
+            assert data["name"] == "Local profile"
+            assert data["goal"] == 72.5
+            assert len(data["weights"]) == 1
+            row = data["weights"][0]
+            assert row["weight_kg"] == 75.25
+            assert _points(data, "body_fat_pct") == [[row["recorded_at"], 18.3]]
+            assert _points(data, "muscle_mass_kg") == [[row["recorded_at"], 52.41]]
+            assert _points(data, "bmi") == []
+            assert db.latest_body_metrics(personal.LOCAL)["body_fat_pct"]["source"] == "manual"
+            assert db.list_guilds() == []
+            await _log(client, "weight_goal", target_kg="71")
+            assert (await _me(client))["goal"] == 71
+            await _log(client, "weight_goal", target_kg=None)
+            assert (await _me(client))["goal"] is None
+    asyncio.run(run())
+
+
+def test_remembered_operator_cookie_cannot_choose_or_read_a_profile(db):
+    db.set_bodyweight(10, OWNER, 77.1)
+    old_cookie = "old-operator-session"
+    digest = hashlib.sha256(old_cookie.encode()).hexdigest()
+    db.web_session_add(digest, datetime.now(timezone.utc) + timedelta(days=2))
+    assert db.web_session_valid(digest)
+
+    async def run():
+        async with _client(db, login=False) as client:
+            headers = {"Cookie": f"{webui.SESSION_COOKIE}={old_cookie}"}
+            assert (await client.get("/api/me", headers=headers)).status == 401
+            assert (await client.get("/weight", headers=headers, allow_redirects=False)).status == 302
+            for route, payload in (
+                ("/api/profile", {"key": str(OWNER)}),
+                ("/api/log", {"action": "weight", "weight_kg": 61}),
+                ("/api/scale", {"action": "sync"}),
+            ):
+                assert (await client.post(route, json=payload, headers=headers)).status == 401
+            assert personal.owner_id(db) is None
+            assert len(db.bodyweight_history(0, OWNER)) == 1
+    asyncio.run(run())
+
+
+def test_choose_profile_once_and_reject_cross_profile_changes(db):
+    db.set_bodyweight(10, OWNER, 72.51, STAMP)
+    db.set_bodyweight(20, OTHER, 98.34, STAMP)
+    other_row = db.bodyweight_history(0, OTHER)[0]["id"]
+    db.add_body_metrics(20, OTHER, {"body_fat_pct": (29.7, "%")}, STAMP)
+    db.bodyweight_goal_set(OTHER, "Someone else", 80.9)
+    db.ha_server_set(OTHER, "http://other-house", "private-token")
+    db.ha_link(OTHER, 20, "other", "sensor.other_weight")
+
+    async def run():
+        async with _client(db) as client:
+            choices = await _me(client)
+            assert set(choices) == {"profiles"}
+            assert {p["key"] for p in choices["profiles"]} == {str(OWNER), str(OTHER)}
+            assert all(set(p) == {"key", "name", "scale"} for p in choices["profiles"])
+            assert "private-token" not in str(choices)
+            await _log(client, "weight", weight_kg=77, expected=409)
+            assert (await client.post("/api/profile", json={"key": "123"})).status == 400
+            assert personal.owner_id(db) is None
+            assert (await client.post("/api/profile", json={"key": str(OWNER)})).status == 200
+            assert (await client.post("/api/profile", json={"key": str(OTHER)})).status == 400
+            for action in ("weight", "weight_delete"):
+                await _log(client, action, id=other_row, user_id=OTHER, weight_kg=62, expected=400)
+            await _log(client, "weight_goal", user_id=OTHER, target_kg=70)
+            await _log(client, "weight", user_id=OTHER, guild_id=20, weight_kg=71.9)
+        async with _client(db) as client:
+            assert personal.owner_id(db) == OWNER and personal.candidates(db) == []
+            data = await (await client.get(f"/api/me?guild=20&user_id={OTHER}")).json()
+            assert [w["weight_kg"] for w in data["weights"]] == [72.51, 71.9]
+            assert data["goal"] == 70 and "profiles" not in data
+            assert _points(data, "body_fat_pct") == []
+            for hidden in ("private-token", "other-house", "other_weight", str(OTHER)):
+                assert hidden not in str(data)
+            assert db.bodyweight_goal_get(OTHER)["target_kg"] == 80.9
+            assert [row["weight_kg"] for row in db.bodyweight_history(0, OTHER)] == [98.34]
+            assert db.latest_body_metrics(OTHER)["body_fat_pct"]["value"] == 29.7
+    asyncio.run(run())
+
+
+def test_new_local_profile_can_leave_all_legacy_records_unselected(db):
+    db.set_bodyweight(10, OWNER, 77.2, STAMP)
+
+    async def run():
+        async with _client(db) as client:
+            assert (await client.post("/api/profile", json={"key": str(personal.LOCAL)})).status == 200
+            assert (await _me(client))["weights"] == []
+            await _log(client, "weight", weight_kg=69.8, recorded_at=STAMP.isoformat())
+            assert db.get_latest_bodyweight(0, personal.LOCAL)["weight_kg"] == 69.8
+            assert db.get_latest_bodyweight(0, OWNER)["weight_kg"] == 77.2
+    asyncio.run(run())
+
+
+def test_local_dates_and_offsets_normalise_to_one_chronological_timeline(db):
+    async def run():
+        async with _client(db) as client:
+            # Adelaide has half-hour offsets in both summer and winter.
+            await _log(client, "weight", weight_kg=70.1, recorded_at="2024-07-01T08:30")
+            await _log(client, "weight", weight_kg=71.2, recorded_at="2024-01-01T08:30")
+            await _log(client, "weight", weight_kg=69.5, recorded_at="2024-07-02T12:00:00+04:00")
+            # A second spelling of the same instant cannot add or replace metrics.
+            await _log(client, "weight", weight_kg=66.6, recorded_at="2024-06-30T23:00:00Z",
+                       metrics={"bmi": 20}, expected=400)
+            data = await _me(client)
+            assert [(w["recorded_at"], w["weight_kg"]) for w in data["weights"]] == [
+                ("2023-12-31T22:00:00+00:00", 71.2),
+                ("2024-06-30T23:00:00+00:00", 70.1),
+                ("2024-07-02T08:00:00+00:00", 69.5),
+            ]
+            assert not _points(data, "bmi")
+    asyncio.run(run())
+
+
+def test_historical_entries_do_not_override_current_linked_protein_target(db):
+    async def run():
+        async with _client(db) as client:
+            db.protein_bw_link_set(personal.LOCAL, grams_per_kg=2)
+            await _log(client, "weight", weight_kg=80, recorded_at="2024-08-01")
+            await _log(client, "weight", weight_kg=75, recorded_at="2024-07-15")
+            previous, current = (await _me(client))["weights"]
+            assert db.protein_goal_get(0, personal.LOCAL)["daily_target_g"] == 160
+            await _log(client, "weight", id=previous["id"], weight_kg=78)
+            assert db.protein_goal_get(0, personal.LOCAL)["daily_target_g"] == 160
+            await _log(client, "weight", id=current["id"], weight_kg=81)
+            assert db.protein_goal_get(0, personal.LOCAL)["daily_target_g"] == 162
+            await _log(client, "weight_delete", id=current["id"])
+            assert db.protein_goal_get(0, personal.LOCAL)["daily_target_g"] == 156
+            await _log(client, "weight_delete", id=previous["id"])
+            assert db.protein_goal_get(0, personal.LOCAL) is None
+            await _log(client, "weight", weight_kg=82)
+            assert db.protein_goal_get(0, personal.LOCAL)["daily_target_g"] == 164
+    asyncio.run(run())
+
+
+def test_correct_and_delete_scale_rows_preserve_other_metrics_and_import_ledger(db):
+    assert db.ha_mark_reading(OWNER, "measurement-id")
+    # Some legacy databases have two weights at the same instant. Their
+    # composition belongs to the timestamp, so it must survive the first delete.
+    for uid, kg in ((OWNER, 76.3), (OWNER, 76.5), (OTHER, 93.2)):
+        db.set_bodyweight(10, uid, kg, STAMP)
+    db.add_body_metrics(10, OWNER, {"body_fat_pct": (21, "%")}, STAMP)
+    db.add_body_metrics(10, OTHER, {"body_fat_pct": (30, "%")}, STAMP)
+
+    async def run():
+        async with _client(db) as client:
+            assert (await client.post("/api/profile", json={"key": str(OWNER)})).status == 200
+            first, second = (await _me(client))["weights"]
+            await _log(client, "weight", id=first["id"], weight_kg=76.4)
+            data = await _me(client)
+            assert data["weights"][0] == {**first, "weight_kg": 76.4}
+            assert _points(data, "body_fat_pct") == [[STAMP.isoformat(), 21]]
+            await _log(client, "weight_delete", id=first["id"])
+            assert _points(await _me(client), "body_fat_pct") == [[STAMP.isoformat(), 21]]
+            await _log(client, "weight_delete", id=second["id"])
+            await _log(client, "weight_delete", id=second["id"], expected=400)
+            data = await _me(client)
+            assert not data["weights"] and not _points(data, "body_fat_pct")
+            assert db.latest_body_metrics(OTHER)["body_fat_pct"]["value"] == 30
+            assert db.ha_reading_imported(OWNER, "measurement-id")
+            assert not db.ha_mark_reading(OWNER, "measurement-id")
+            assert db.add_body_metrics(10, OWNER, {"body_fat_pct": (22, "%")}, STAMP) == 0
+            with db._conn() as conn:
+                assert not conn.execute(
+                    "SELECT 1 FROM body_metrics WHERE user_id = ?", (OWNER,),
+                ).fetchone()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fields", [
+    {"weight_kg": None}, {"weight_kg": "NaN"}, {"weight_kg": "inf"},
+    {"weight_kg": True}, {"weight_kg": 0}, {"weight_kg": -1}, {"weight_kg": 126},
+    {"recorded_at": "not a date"}, {"recorded_at": "9999-12-31T23:00:00Z"},
+    {"recorded_at": "1800-05-02"}, {"recorded_at": "2024-10-06T02:30"},  # DST gap
+    {"id": "not-an-id"}, {"id": "9" * 40},
+    {"metrics": []}, {"metrics": {"unknown": 5}}, {"metrics": {"weight": 7}},
+    {"metrics": {"body_fat_pct": 17, "body_water_pct": 101}},
+    {"metrics": {"bmi": "NaN"}}, {"metrics": {"bone_mass_kg": True}},
+    {"metrics": {"muscle_mass_kg": -5}},
+])
+def test_invalid_weight_or_composition_does_not_persist_partial_entries(db, fields):
+    async def run():
+        async with _client(db, options={"MAX_WEIGHT_KG": "125"}) as client:
+            await _log(client, "weight", expected=400, **{"weight_kg": 75, **fields})
+            data = await _me(client)
+            assert data["weights"] == []
+            assert all(not metric["points"] for metric in data["metrics"])
+    asyncio.run(run())
+
+
+def test_invalid_goals_and_non_json_requests_leave_goal_intact(db):
+    async def run():
+        async with _client(db) as client:
+            await _log(client, "weight_goal", target_kg=72)
+            for wrong in ({}, {"target_kg": 0}, {"target_kg": False}, {"target_kg": "NaN"},
+                          {"target_kg": -1}, {"target_kg": 501}):
+                await _log(client, "weight_goal", expected=400, **wrong)
+            response = await client.post("/api/log", data={"action": "weight_goal"})
+            assert response.status == 415
+            assert (await client.post("/api/log", json=[])).status == 400
+            assert (await _me(client))["goal"] == 72
+    asyncio.run(run())

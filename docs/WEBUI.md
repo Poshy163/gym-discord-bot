@@ -1,175 +1,110 @@
-# Web dashboard
+# Using Gym Journal
 
-An authenticated, browser-based operator dashboard for the gym bot. It runs as
-a **second web server** (separate from the Strava callback server) on its own
-port and reads/writes the same SQLite database the bot uses. Use it to browse
-and edit everything the bot tracks, see each member's roles, and read a unified
-audit log — without going through Discord.
+Open the dashboard at `http://<host>:8099/` on your private network.
+Use a trusted HTTPS proxy or VPN for remote access. Anyone who can reach
+a fresh installation can set its first password, so complete setup
+before sharing network access.
 
-It is **disabled by default** and only starts once you set a login password.
+## First sign-in
 
-## What you get
+Set a password of at least 12 characters. An empty database starts with
+a local profile. If you are upgrading, sign in again and choose your
+existing profile to keep its history and active links. The initial
+selection is saved for the whole installation. Renaming the profile
+changes its display name only. See the [upgrade checklist](CONFIG.md#upgrading-an-existing-deployment)
+before choosing a profile.
 
-| Tab | Shows |
+There is one dashboard login. Anyone with it can view and edit the
+journal and manage integrations. An ordinary session has a seven-day
+maximum and ends when the supervisor restarts. **Keep me signed in for
+30 days** survives restarts. Sign out on shared devices. Changing the
+dashboard password signs out all current sessions.
+
+## Where to go
+
+| Tab | What you can do |
 | --- | --- |
-| **Overview** | Server totals (members, roles, lifts, lifters, exercises) and the latest audit activity. |
-| **Members** | Searchable list with avatars. Click through to a rich per-member page: lift/nutrition counters, **today's calories & protein vs goal** (progress bars, measured against whichever target set today falls under), **nutrition targets** (weekday + weekend calories and protein, editable — leave a weekend box empty to use the weekday number all week, clear a weekday box to switch that tracker off; changes apply from today and never re-score past days), a **bodyweight trend sparkline**, and Home Assistant **body-composition trends** (the latest value, change from the previous reading, and up to 90 recent points for every recognized scale metric), **lift goals** with progress, the member's **saved foods** (add / edit / delete, including protein), linked Strava/Revo/Home Assistant status, full role list, and audit history. Consumer smart-scale composition values are estimates affected by hydration and measurement conditions, so the dashboard presents deltas neutrally and labels them as non-medical trends. |
-| **Activity** | A game/presence feed for every tracked user (window default **7 days**): avatar with a live status dot (online/idle/dnd/offline), what they're playing right now (with the game's art when Discord exposes rich-presence assets, else a clean coloured tile), and their most-played games with playtime bars. **📜 Log** on any card (or clicking a game in its most-played list) opens that member's **session history** — every stretch of a title with its clock times and length ("Rainbow Six Siege · 22:04 → 00:31 · 2h 27m"), newest first and grouped by day, with a still-running stint marked live. Click a title to filter the log to it. Times are shown in `DISPLAY_TIMEZONE`. Needs `ENABLE_PRESENCE_TRACKING=true` + users added via `/track start`. |
-| **Messages** | A **Discord-style message browser**: a channel sidebar (each channel with its logged-message count, most-active first) and a chat pane showing that channel's history grouped by author, like Discord — including **photos/images and GIFs** (Tenor/Giphy GIFs play inline; user mentions render as names). Messages are logged for **all members and bots** once they post (`ENABLE_MESSAGE_LOGGING`, on by default; set `=false` to disable) — so the bot's own announcements appear too. On startup the bot **back-scans recent history** so it isn't empty on a fresh deploy (`MESSAGE_LOG_BACKFILL_DAYS`, default 30, `0` to skip). You can blacklist a member straight from a chat message (hover → **🚫**) or by ID via the sidebar **🚫 Blacklist** button, with a reason. A blacklisted member **can no longer add anything to the bot** — chat logging (lifts/calories/protein/bodyweight) *and* slash/prefix commands are all blocked — but their **messages are still logged and kept** (nothing is deleted). The bot posts a public message **pinging them with the reason**. |
-| **Voice** | **Who's in voice right now** — each occupied voice channel with its members (and 🔴 streaming / 🔇 deaf / 🔈 mute indicators), read live from Discord — plus a **join / leave / move log** of recent voice activity. Tracking uses only the non-privileged voice_states intent; on by default (`ENABLE_VOICE_TRACKING`, set `=false` to disable). |
-| **Roles** | Each role with its colour, position, and a live member count → list. |
-| **Leaderboard** | Pick an exercise; see the ranked best lift per member, with 🥇🥈🥉 and avatars. |
-| **Audit** | A filterable (role / member / data) feed of changes, with actor + subject avatars — see below. |
-| **Lifts / Calories / Protein** | The raw entries (searchable, optionally filtered to one member), with inline **delete**, and **edit** for lifts. |
+| [Overview](#overview) | Review recent progress and today's totals. |
+| [Weight](#weight) | Log weigh-ins, follow composition trends, set a goal and download a CSV. |
+| [Training](#training) | Track lifts, personal bests, goals, cardio programs and workouts. |
+| [Nutrition](#nutrition) | Record meals, reuse saved foods, set targets and review daily totals. |
+| [Settings](#settings) | Manage your profile, scale, time zone, backups and optional integrations. |
 
-Avatars (Discord profile pictures) appear throughout; a member with no avatar
-falls back to a coloured initial. All edits made here — including saved-food
-changes — are written to the audit log under `web:<ip>`.
+### Overview
 
-The dashboard is responsive: navigation scrolls horizontally on narrow screens,
-data tables remain usable without widening the whole page, and the Messages
-browser stacks its channel list above chat on phones. Keyboard users can press
-`/` from any searchable page to jump directly to its search field. The active
-section, loading state, errors, dialogs, and action notifications are also
-exposed to assistive technology.
+Select a body composition card to see its readings. Use the refresh
+button to reload the journal from local storage. The
+Home Assistant scale polls in the background. Strava has its own sync
+button. The theme control switches the journal's appearance.
 
-The header reports whether the dashboard API is reachable, whether the Discord
-bot is down while the dashboard remains available, and when the dashboard API
-has not been checked for two minutes. It does not claim that Discord, Revo, or
-other upstream sources are current. A linked Revo account shows its last saved
-poll time on the member page, explicitly as cached metadata. Use the theme
-button to cycle between system, dark, and light appearance; the choice stays in
-that browser.
+### Weight
 
-## The audit log
+Choose **Log weight**, enter kilograms and select the measurement time
+in your journal's display timezone. Expand **Add body composition** to
+include any known measurements. Leave unknown fields empty. Choose
+**Set goal** to track progress or clear the target to remove a goal.
 
-The audit log is a single append-only trail in the `audit_log` table, written
-by the bot from gateway events and by the dashboard on every edit. It covers:
+Switch between bodyweight and composition measurements above the chart.
+Use **30D**, **90D**, **1Y** or **All** to change the range. In **Weight
+history**, select the metric count to inspect an individual weigh-in.
 
-- **Roles** — a member gaining or losing a role (**with the moderator who made
-  the change**, when available — see below); roles created, deleted, or renamed.
-- **Members** — joins, leaves, nickname/username changes, and **kicks/bans**
-  (with the moderator and reason, when the audit-log permission is granted).
-- **Data** — essentially everything that mutates tracked data, after the
-  startup backfill settles so re-imports don't flood it:
-  - **logs** — lifts, calories, protein logged through normal bot use;
-  - **reverts/undos** — when the bot removes an entry (the ❌ reaction undo,
-    `/undo`, an edit that removed the amount), recorded with *who* triggered
-    it;
-  - **goals** — lift goals set/removed, calorie & protein targets set, and
-    tracking turned off;
-  - **bodyweight** logged;
-  - **saved foods** created/removed;
-  - every **add / delete / edit** performed from the dashboard itself
-    (attributed to `web:<ip>`, since the dashboard has one shared login).
+The timeline includes manual entries and imported scale readings.
+Editing a weight keeps its exact time and associated composition.
+Deleting the last weigh-in for a timestamp also removes that reading's
+composition.
 
-  The audit tab shows friendly labelled actions (🏋️ logged, ↩️ undone, 🎯 goal
-  set, 👢 kicked …), is filterable by category, searchable, and pages through
-  the full history with **Load more**.
+**Weight history → Export CSV** downloads `weigh-ins.csv` with all
+weigh-ins, timestamps, kilogram values and available composition columns.
+The export includes the whole history regardless of the visible page or
+chart range. Keep the file private. For a complete restore, use the
+[database backup](CONFIG.md#secrets-and-encryption).
 
-### Seeing *who* changed a role
+### Training
 
-Discord's member-update gateway event says a member's roles changed but not who
-changed them. To attribute role and nickname changes to the moderator who made
-them, the bot reads the guild's audit log via the `on_audit_log_entry_create`
-event — which requires the bot to have the **View Audit Log** permission in the
-server (the moderation intent it also needs is non-privileged and on by
-default). Grant that permission and audit rows read e.g. *"gained role Admin (by
-Josh)"* with the actor shown in the **Actor** column.
+- **Log lift** records an exercise, load and optional reps. For weighted
+  bodyweight movements, check **Weight added to bodyweight** and enter
+  only the added load. The personal bests view tracks these separately
+  from absolute loads. Set a lift goal or filter the history by exercise.
+- Manual lifts can be edited or deleted. Imported Hevy lifts are marked
+  **Hevy**. Correct the source workout in Hevy.
+- **Log cardio** records an activity, minutes and effort. **New program**
+  accepts a sequence such as `15m bike level 4, 10m rower`. Use
+  **Log session** and rate the effort to update the next workout.
+- **Sync Strava** appears for linked profiles. It fetches up to 100
+  recent workouts from the last 90 days. Historical Apple Health
+  workouts are visible if the profile already has them. The former
+  Apple Health receiver is retired.
 
-Without that permission the change is still recorded (so nothing is lost), just
-without the actor — the row reads *"gained role Admin"* and the actor shows as
-`—`.
+### Nutrition
 
-## Setup
+Use **Log meal** for calories, protein or both. Save frequent foods with
+per-serving values, then log the number of servings. Use **Save meal**
+to combine foods you often eat together, such as `2x eggs, toast`.
+Filter the meal history by day to check totals or correct entries.
 
-The dashboard is always on — it is where the bot is configured, so it cannot
-depend on the bot being configured. There is nothing to set up in advance.
+**Targets** sets daily calories and protein. Leave weekend fields empty
+to use the same target every day. A protein ratio in grams per kilogram
+replaces the fixed protein targets and follows new weigh-ins. Clear the
+ratio to return to fixed targets. The maintenance estimate uses up to
+30 days of logged weights and meals and reports when data is sparse.
 
-1. **Start the container** and open `http://<host>:8099/` (the compose file maps
-   host 8099 to the container's 8081).
+### Settings
 
-2. **Set a password.** The first visit shows a setup page; choose a password of
-   at least 12 characters. From then on it's the normal login page. Select
-   **Keep me signed in for 30 days** only on a trusted device if you want the
-   login to survive browser, supervisor, container, or host restarts.
+Choose **Home Assistant → Connect** and use **Find weight sensors** to
+select your [own scale](HOME_ASSISTANT.md). Use **Sync now** to check
+for a new measurement or **Import history** to look back up to 90 days.
+Disconnecting removes the stored token and preserves history.
 
-   > **The claim window is open until you do this.** Anyone who can reach the
-   > port can set that password and take control of the bot. Keep it on a LAN or
-   > behind a VPN, or set the password immediately after starting the container.
-   > The claim is written to the audit log with the claiming IP.
+The [Hevy Discord bridge](HEVY.md) and [Strava refresh](STRAVA.md) are
+optional. The web app works with both disabled. Changes under
+**Hevy workouts → Exercise names** affect future imports for every
+linked Hevy account. To recover access or change deployment settings,
+see [Configuration](CONFIG.md).
 
-3. **Enter your Discord token** under **Settings → Discord**. The bot connects
-   within a few seconds.
+## Local preview
 
-4. **Turn on member mirroring** (optional) under **Settings → Dashboard →
-   Mirror members & roles**. This populates the Members and Roles tabs and the
-   audit log. It requires the privileged **Server Members** intent — turn it on
-   in the [Discord Developer Portal](https://discord.com/developers/applications)
-   under **Bot → Privileged Gateway Intents → Server Members Intent** *first*,
-   or Discord will refuse the gateway connection and the bot won't start.
-
-If you previously ran the dashboard with `WEBUI_PASSWORD` set, that password
-keeps working and there is no setup page — see
-[docs/CONFIG.md](CONFIG.md#upgrading-an-existing-deployment).
-
-Change the password later under **Settings → Dashboard account**. That signs
-out every existing session, including your own on other devices.
-
-Lost it? `docker compose exec gym-bot python -m app.supervisor reset-password`.
-
-## Safe local UI preview
-
-For a disposable browser preview with seeded fake members and no Discord worker,
-run `python scripts/preview_webui.py --port 8082`, then open
-`http://127.0.0.1:8082/` and sign in with `preview-only-password`. The script
-binds only to loopback and deletes its temporary database and placeholder data
-when stopped with Ctrl+C.
-
-## Security notes
-
-- **Always front it with HTTPS** (a reverse proxy such as Caddy/nginx, or a
-  VPN/Tailscale) in any non-trivial deployment. The login password and session
-  cookie travel in plaintext over HTTP otherwise, and the dashboard exposes
-  member data. The session cookie is marked `Secure` automatically when the
-  request arrives over HTTPS.
-- The dashboard has a **single shared password**, no per-user accounts. Anyone
-  with the password can view and edit data, **including the Discord token and
-  the admin user list**. Treat it as full control of the bot.
-- The password is stored as a PBKDF2-HMAC-SHA256 hash (600,000 iterations), not
-  in plaintext.
-- The login form is rate limited: five wrong passwords from one IP triggers a
-  15-minute lockout. Note the client IP is taken from `X-Forwarded-For`, so the
-  limit is only as trustworthy as your proxy.
-- An ordinary login uses a browser-session cookie and an in-memory server
-  session (with a seven-day maximum). It survives a Discord bot-worker restart,
-  but closing the browser or restarting the supervisor/container signs it out.
-- **Keep me signed in for 30 days** creates a fixed-expiry remembered session
-  that survives supervisor/container restarts. SQLite stores only a SHA-256
-  digest of its random token, never the reusable browser token. Logging out or
-  changing the dashboard password revokes it immediately.
-
-## How the data stays in sync
-
-- On startup (and on **↻ Sync** in the header, or when the bot joins a new
-  guild) the bot does a full refresh of roles + members for each guild.
-- Live gateway events keep it current: `on_member_join` / `on_member_remove`,
-  `on_member_update` (roles + nickname), `on_user_update` (username), and the
-  `on_guild_role_*` events.
-- The mirror lives in the `members`, `member_roles`, `guild_roles`, and
-  `guild_meta` tables; a member who leaves is kept (marked not-present) so old
-  audit rows still resolve to a name.
-
-## Turning it off
-
-Set `WEBUI_DISABLED=1` in `docker-compose.yml` and restart. This is deliberately
-the **only** way to disable it — it is not editable from the dashboard, because
-turning off the dashboard from inside the dashboard would be a one-way door.
-
-With it off, the bot runs on whatever configuration is already stored plus your
-environment variables, and there is no way to change anything without editing
-compose again. The mirrored tables are harmless if left in place.
-
-To stop mirroring members and roles without disabling the dashboard, turn off
-**Settings → Dashboard → Mirror members & roles**. That also stops the bot
-requesting the Server Members intent (unless presence tracking still needs it).
+With Python dependencies installed, run
+`python scripts/preview_webui.py --port 8082` and open
+[the preview](http://127.0.0.1:8082/). Sign in with
+`preview-only-password`. The preview uses a disposable database and
+starts no Discord worker. Use test data only and stop it with Ctrl+C.

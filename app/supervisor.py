@@ -2,7 +2,7 @@
 
 ``python -m app.supervisor`` is PID 1. It opens and migrates
 ``/data/gym.sqlite3``, resolves configuration, serves the operator dashboard,
-runs the nightly backup and the game-icon refresh, and spawns ``python -m
+runs the nightly backup and scale sync, and spawns ``python -m
 app.bot`` as a child whenever a Discord token is configured.
 
 The point of the split is that the dashboard must work when the bot does not.
@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import config as config_mod
 from . import (
-    dayspans, game_icons, secretbox, settings_service, targets, webui, workerlink,
+    secretbox, settings_service, targets, webui, workerlink,
 )
 from .db import Database
 from .settings_service import DbAuth, SettingsService
@@ -121,7 +121,7 @@ class WorkerSupervisor:
 
     def _headline(self) -> str:
         if self.state == WorkerState.NOT_CONFIGURED:
-            return "No Discord token yet — add one below to start the bot."
+            return "Hevy feed disabled or no Discord token configured."
         if self.state == WorkerState.QUARANTINED:
             if self.last_exit_code == EX_AUTH:
                 return ("Discord rejected the bot token. Paste a fresh one from "
@@ -147,12 +147,11 @@ class WorkerSupervisor:
         if self._stopping or self.state == WorkerState.QUARANTINED:
             return
         cfg = self._settings.current()
-        if not cfg["DISCORD_TOKEN"]:
+        if not cfg["DISCORD_TOKEN"] or cfg["HEVY_DISABLED"]:
             if self.state != WorkerState.NOT_CONFIGURED:
                 self.state = WorkerState.NOT_CONFIGURED
             LOG.info(
-                "Discord bot idle — no token configured. Set one in the "
-                "dashboard under Settings → Discord."
+                "Optional Hevy worker disabled or missing a Discord token."
             )
             return
         if self._proc is None:
@@ -484,24 +483,6 @@ async def backup_loop(db: Database, settings: SettingsService) -> None:
             LOG.exception("Backup rotation failed")
 
 
-async def game_icon_loop(settings: SettingsService) -> None:
-    """Refresh the game-icon map daily. Belongs with the dashboard that reads it."""
-    while True:
-        cfg = settings.current()
-        if cfg["INTEGRATIONS_ONLY"]:
-            await asyncio.sleep(60)
-            continue
-        try:
-            await game_icons.refresh(
-                cfg["GAME_ICONS_CACHE"],
-                max_age_days=cfg["GAME_ICONS_REFRESH_DAYS"],
-                force=cfg["GAME_ICONS_REFRESH_DAYS"] <= 0,
-            )
-        except Exception:
-            LOG.exception("Game-icon refresh failed")
-        await asyncio.sleep(24 * 3600)
-
-
 async def unclaimed_warning_loop(auth: DbAuth) -> None:
     """Keep the open-claim window visible in the logs until someone claims it."""
     while not auth.is_claimed():
@@ -609,31 +590,6 @@ async def _run() -> int:
         auth=auth,
         settings=settings,
         supervisor=supervisor,
-        # Computed locally from SQLite -- see app/dayspans.py for why these
-        # three must never become RPC hops.
-        today_window=lambda: dayspans.today_window(tz_of()),
-        calorie_streak=lambda uid: dayspans.calorie_streak(db, uid, tz_of()),
-        protein_streak=lambda uid: dayspans.protein_streak(db, uid, tz_of()),
-        # Everything below genuinely needs a live gateway.
-        resync=supervisor.link.proxy("resync"),
-        list_channels=supervisor.link.proxy("list_channels"),
-        invite_user=supervisor.link.proxy("invite_user"),
-        set_member_role=supervisor.link.proxy("set_member_role"),
-        member_moderation=supervisor.link.proxy("member_moderation"),
-        remove_timeout=supervisor.link.proxy("remove_timeout"),
-        set_auto_untimeout=supervisor.link.proxy("set_auto_untimeout"),
-        announce_blacklist=supervisor.link.proxy("announce_blacklist"),
-        voice_snapshot=supervisor.link.proxy("voice_snapshot"),
-        presence_track=supervisor.link.proxy("presence_track"),
-        # Callables, not values: these three change from the Settings tab, and
-        # freezing them at boot would make a setting that says "Saved, no
-        # restart needed" keep serving the old value until the container
-        # itself restarted.
-        presence_enabled=lambda: bool(settings.current()["ENABLE_PRESENCE_TRACKING"]),
-        media_dir=lambda: (
-            settings.current()["MEDIA_DIR"]
-            if settings.current()["ENABLE_MEDIA_DOWNLOAD"] else None
-        ),
         display_tz=tz_of,
     )
 
@@ -659,7 +615,6 @@ async def _run() -> int:
 
     tasks = [
         asyncio.create_task(backup_loop(db, settings)),
-        asyncio.create_task(game_icon_loop(settings)),
         asyncio.create_task(unclaimed_warning_loop(auth)),
         asyncio.create_task(_link_poll_loop(supervisor)),
     ]
@@ -696,6 +651,7 @@ def _reset_password(db_path: str) -> int:
     the volume when someone locks themselves out.
     """
     db = Database(db_path, migrate=True)
+    db.web_sessions_clear()
     db.meta_set(settings_service.META_PASSWORD_HASH, "")
     with contextlib.suppress(Exception):
         db._connection.execute(  # noqa: SLF001 - admin path

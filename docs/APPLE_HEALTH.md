@@ -1,5 +1,8 @@
 # Apple Health / Fitness
 
+> Archived instructions. Gym Journal no longer runs the Apple Health receiver.
+> Previously imported workouts are available in Training.
+
 This integration imports Apple Watch and iPhone workout summaries without a
 Strava subscription or another paid service. HealthKit is device-local, so the
 bot cannot poll Apple directly: a personal iPhone Shortcut sends the workout to

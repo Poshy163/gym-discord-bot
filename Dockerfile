@@ -17,7 +17,7 @@ RUN useradd --create-home --uid 1000 gymbot \
 USER gymbot
 
 VOLUME ["/data"]
-EXPOSE 8080 8081
+EXPOSE 8081
 
 # Health is "is the supervisor serving the dashboard?" — deliberately NOT "is
 # the Discord bot connected". The supervisor staying up while the bot is down is

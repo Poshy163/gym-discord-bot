@@ -472,13 +472,10 @@ _SETTINGS: tuple[Setting, ...] = (
             "the change to their imported lifts here too, and post a short "
             "correction to the feed when a personal best moves because of it. "
             "Only reaches workouts imported after this feature landed."),
-    _S("HEVY_PUSH_BODYWEIGHT", "bool", "1", "hevy", _bool,
-       apply="worker", label="Mirror weigh-ins to Hevy",
-       help="When a member logs a bodyweight -- by hand or from a linked "
-            "smart scale -- write it to their Hevy body measurements too, "
-            "along with body fat and lean mass when the scale reports them. "
-            "Only affects members who linked Hevy. Existing hand-entered "
-            "measurements (waist, chest, ...) are never overwritten."),
+    # Recognise the legacy key so env import remains compatible. It cannot
+    # enable measurement transfers, even on older databases.
+    _S("HEVY_PUSH_BODYWEIGHT", "bool", "0", "hevy", lambda _: False,
+       apply="env-only", label="Retired measurement mirror"),
     _S("HEVY_FERNET_KEY", "secret", "", "hevy", _strip,
        apply="worker", secret=True, sibling_env=True,
        label="Hevy encryption key",
@@ -486,32 +483,27 @@ _SETTINGS: tuple[Setting, ...] = (
             "existing deployment."),
 
     # ---- Home Assistant --------------------------------------------------
-    # There is deliberately no URL or token here. Every member brings their own
-    # Home Assistant, set up with /setup_ha, and the credential is stored
-    # Fernet-encrypted per user like the Hevy/Strava/Revo ones -- so an operator
-    # never holds somebody else's house key, and members on different servers can
-    # all use the feature. What is left here is the global tuning.
+    # Only the dashboard polls the selected profile's encrypted connection.
     _S("HA_DISABLED", "bool", "0", "homeassistant", _bool,
-       apply="worker", label="Disable Home Assistant entirely"),
+       apply="hot", label="Disable Home Assistant entirely"),
     _S("HA_POLL_MINUTES", "int", "10", "homeassistant", _floor_int(1),
-       apply="worker", min=1, max=1440, label="Poll interval (minutes)",
+       apply="hot", min=1, max=1440, label="Poll interval (minutes)",
        help="How often to check for new weigh-ins. A scale only reports when "
             "someone stands on it, so this is cheap."),
     _S("HA_BACKFILL_DAYS", "int", "14", "homeassistant", _floor_int(0),
-       apply="worker", min=0, max=90, label="Import weigh-ins from the last (days)",
-       help="How far back past weigh-ins are imported. The first link is "
-            "announced as one summary rather than an alert each. 0 means the "
+       apply="hot", min=0, max=90, label="Import weigh-ins from the last (days)",
+       help="How far back past weigh-ins are imported. 0 means the "
             "current reading only. Where the history comes from depends on the "
             "scale -- see docs/HOME_ASSISTANT.md; if it comes from Home "
             "Assistant's recorder, that keeps 10 days by default."),
     _S("HA_IGNORE_ENTITIES", "csv", "", "homeassistant", _csv_lower,
-       apply="worker", label="Ignore entities containing",
+       apply="hot", label="Ignore entities containing",
        help="Comma-separated text fragments. Any body sensor whose entity id "
             "contains one is ignored completely -- not listed, not linkable, "
             "never polled. Use it for the phantom entities a phone or fitness "
             "bridge creates and then never writes to, e.g. _iphone."),
     _S("HA_VERIFY_SSL", "bool", "1", "homeassistant", _bool,
-       apply="worker", label="Verify the TLS certificate",
+       apply="hot", label="Verify the TLS certificate",
        help="Turn off only if someone's Home Assistant uses a self-signed "
             "certificate. Plain http:// on a LAN is unaffected. This applies to "
             "every member, so prefer a real certificate."),

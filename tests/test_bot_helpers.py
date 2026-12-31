@@ -641,6 +641,8 @@ def test_build_progress_payload_is_json_serializable():
         "just_right",
         program_id=cardio_program["id"],
         program_name=cardio_program["name"],
+        # Put the fixture strictly before the report's exclusive upper bound.
+        logged_at=datetime.now(timezone.utc) - timedelta(minutes=10),
     )
     ended = datetime.now(timezone.utc) - timedelta(hours=1)
     _bot_db.apple_health_link(7, "test-token-hash")
@@ -2092,37 +2094,18 @@ def test_manual_nick_commands_are_removed():
     assert not hasattr(bot, "remove_nick_cmd")
     assert bot.bot.tree.get_command("set_nick") is None
     assert bot.bot.tree.get_command("remove_nick") is None
-    # The kept pieces still exist (display + chat targeting rely on them).
-    assert hasattr(bot, "_bot_name")
-    assert hasattr(bot, "_resolve_nickname_target")
-    assert bot.bot.tree.get_command("nicks") is not None
+    assert bot.bot.tree.get_command("nicks") is None
 
 
-def test_apple_health_commands_are_grouped_below_discord_global_limit():
+def test_only_hevy_workout_commands_are_registered():
     import app.bot as bot
 
-    group = bot.bot.tree.get_command("cardio")
-    assert group is not None
-    names = {command.name for command in group.commands}
-    assert {
-        "apple_link", "apple_status", "apple_unlink", "apple_recent",
-        "apple_help",
-    } <= names
-    assert len(bot.bot.tree.get_commands()) <= 100
-
-
-def test_hevy_commands_are_grouped_below_discord_global_limit():
-    """The six hevy_* roots became one /hevy group (freeing five slots at the
-    100-root cap), plus the admin subcommands that write settings from Discord."""
-    import app.bot as bot
-
+    assert {command.name for command in bot.bot.tree.get_commands()} == {"hevy"}
     group = bot.bot.tree.get_command("hevy")
-    assert group is not None
-    names = {command.name for command in group.commands}
-    assert {
+    assert {command.name for command in group.commands} == {
         "link", "unlink", "status", "sync", "help", "recent",
-        "feed", "interval", "mirror",
-    } <= names
+        "feed", "interval", "routines", "routine",
+    }
     # The old roots are gone, not duplicated.
     for stale in ("hevy_link", "hevy_unlink", "hevy_status",
                   "hevy_sync", "hevy_help", "hevy_recent"):

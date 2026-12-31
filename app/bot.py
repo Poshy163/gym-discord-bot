@@ -1,8 +1,8 @@
-"""Gym tracking Discord bot.
+"""Optional Hevy workout bridge.
 
-Auto-detects gym posts in configured channels, parses lifts, and stores them
-in SQLite. Exposes slash commands for querying stats, progress, and
-leaderboards.
+Only /hevy is registered with the gateway. Legacy command objects below
+remain unregistered for compatibility with the standalone helper modules.
+The supervisor owns private tracking and the dashboard.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from typing import NamedTuple
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import tasks
 from dotenv import load_dotenv
 
 from .aliases import (
@@ -81,8 +81,8 @@ from . import calories
 from . import cardio
 from . import config as config_mod
 from . import dayspans
+from .features import INTEGRATION_COMMANDS
 from . import food_lookup
-from . import game_icons
 from . import gemini_client
 from . import ha_client
 from . import hevy_client
@@ -100,7 +100,6 @@ from . import strava_maps
 from . import strava_web
 from . import tdee as tdee_lib
 from . import ui
-from . import webui
 from . import workerlink
 
 # Set of all alias phrases (canonical + aliases) the built-in table already
@@ -280,7 +279,6 @@ def _bind_config(cfg: config_mod.Config) -> None:
     g["HEVY_DISABLED"] = cfg["HEVY_DISABLED"]
     g["HEVY_FEED_CHANNEL_ID"] = cfg["HEVY_FEED_CHANNEL_ID"]
     g["HEVY_POLL_MINUTES"] = cfg["HEVY_POLL_MINUTES"]
-    g["HEVY_PUSH_BODYWEIGHT"] = cfg["HEVY_PUSH_BODYWEIGHT"]
     g["HEVY_EDIT_SYNC"] = cfg["HEVY_EDIT_SYNC"]
 
     # -- Home Assistant ---------------------------------------------------
@@ -308,32 +306,30 @@ if not TOKEN:
 # Bot "accent" colour for embeds.
 EMBED_COLOUR = discord.Colour.from_str("#f26522")
 
-# Load the icon cache (or bundled seed) now — cheap and network-free — so icons
-# work the moment the dashboard serves a request; the live refresh runs in the
-# supervisor.
-game_icons.configure(GAME_ICONS_CACHE)
 
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = False
-if ENABLE_PRESENCE_TRACKING:
-    intents.presences = True
-    intents.members = True
-if ENABLE_MEMBER_MIRROR:
-    # Required to enumerate members/roles and receive on_member_* events.
-    intents.members = True
-if AUTO_UNTIMEOUT:
-    # on_member_update only fires (so we can catch a new timeout) with the
-    # members intent. Enable the non-privileged moderation events too so the
-    # bot also receives them where available.
-    intents.members = True
-    intents.moderation = True
-# Deny mention parsing by default. Individual notification paths opt in to the
-# one role/user mention they intentionally send.
-bot = commands.Bot(
-    command_prefix="!gym ", intents=intents,
-    allowed_mentions=discord.AllowedMentions.none(),
-)
+class _HevyClient(discord.Client):
+    """Guild metadata lets us resolve the feed channel and slash commands."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            intents=discord.Intents(guilds=True),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.tree = app_commands.CommandTree(self)
+
+    async def close(self) -> None:
+        global _rpc_runner
+        await _stop_background_loops()
+        if _rpc_runner is not None:
+            try:
+                await _rpc_runner.cleanup()
+            except Exception:
+                LOG.warning("Control socket cleanup failed", exc_info=True)
+            _rpc_runner = None
+        await super().close()
+
+
+bot = _HevyClient()
 
 # Make every slash command usable in DMs and as a user-installed app, not just
 # in guild channels. These tree-level defaults are inherited by all commands
@@ -1109,19 +1105,6 @@ def _resolve(guild_id: int, name: str) -> str:
 # if it had come from the interaction.
 # ---------------------------------------------------------------------------
 
-# Commands that are useful in a DM even when we can't resolve a server (they
-# don't read guild-scoped data, or they set the default themselves). These are
-# allowed through ``_tree_interaction_check`` without a resolved guild.
-_CONTEXT_FREE: frozenset[str] = frozenset({
-    "ping", "help", "version", "server",
-    "revo_link", "revo_unlink", "help_revo_link",
-    "strava_link", "strava_unlink",
-    # Subcommands resolve by qualified_name, which is space-separated. These
-    # write global settings and read no guild data.
-    "hevy feed", "hevy interval", "hevy mirror",
-})
-
-
 def _shared_guild_ids(user_id: int) -> list[int]:
     """Guild IDs the bot shares with ``user_id``.
 
@@ -1193,35 +1176,42 @@ def _guild_has_gym_channel(guild: "discord.Guild | None") -> bool:
 
 
 async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
-    """Resolve a guild for DM interactions before any command runs.
-
-    Guild interactions pass straight through. For DMs we stash the effective
-    guild on ``interaction.extras['guild_id']``; if we can't determine one we
-    let context-free commands (and autocomplete) through but ask everyone else
-    to disambiguate with ``/server``.
-
-    Blacklisted members are blocked from running any command here (their chat is
-    still logged, but they can't add anything to the bot).
-    """
+    """Reject stale commands even while Discord propagates a reduced tree."""
     is_autocomplete = interaction.type is discord.InteractionType.autocomplete
-    if INTEGRATIONS_ONLY:
-        from .features import INTEGRATION_COMMANDS
-        name = (interaction.data or {}).get("name", "")
-        if name not in INTEGRATION_COMMANDS:
-            if is_autocomplete:
-                await interaction.response.autocomplete([])
-            else:
-                await interaction.response.send_message(
-                    "This bot is configured for Hevy and Strava only.",
-                    ephemeral=True,
-                )
-            return False
+    data = interaction.data or {}
+    options = data.get("options") or []
+    if data.get("name") not in INTEGRATION_COMMANDS or (
+        options and hevy_group.get_command(options[0].get("name", "")) is None
+    ):
+        if is_autocomplete:
+            await interaction.response.autocomplete([])
+        else:
+            await interaction.response.send_message(
+                "Only Hevy workout commands are available here.",
+                ephemeral=True,
+            )
+        return False
 
     # Resolve the effective guild (own guild, or DM-resolved default) up front so
     # the blacklist gate applies to both guild and DM interactions.
     eff_gid = interaction.guild_id
     if eff_gid is None:
+        # No privileged member cache or automatic mirroring. For a new
+        # installation a DM can still be attributed to the feed guild (or
+        # the only guild) after a positive membership check.
         eff_gid = _effective_guild_for_dm(interaction.user.id)
+        if eff_gid is None:
+            channel = bot.get_channel(HEVY_FEED_CHANNEL_ID) if HEVY_FEED_CHANNEL_ID else None
+            guild = getattr(channel, "guild", None)
+            if guild is None and len(bot.guilds) == 1:
+                guild = bot.guilds[0]
+            if guild is not None:
+                try:
+                    await guild.fetch_member(interaction.user.id)
+                except discord.HTTPException:
+                    pass
+                else:
+                    eff_gid = guild.id
         if eff_gid is not None:
             interaction.extras["guild_id"] = eff_gid
 
@@ -1238,36 +1228,9 @@ async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
             )
             return False
 
-    if INTEGRATIONS_ONLY and interaction.guild is not None:
-        # Keep the integration account directory usable without enabling
-        # general member, role, audit, presence or message mirroring.
-        db.upsert_member(
-            interaction.guild.id, interaction.user.id,
-            interaction.user.name, interaction.user.display_name,
-        )
-
-    if interaction.guild_id is not None:
-        return True
-
-    if eff_gid is not None:
-        return True
-
-    # Autocomplete can't render a normal reply — just allow it (callbacks fall
-    # back to an empty guild and return no suggestions).
-    if is_autocomplete:
-        return True
-
-    cmd = interaction.command
-    name = getattr(cmd, "qualified_name", None) or getattr(cmd, "name", "")
-    if name in _CONTEXT_FREE:
-        return True
-
-    await interaction.response.send_message(
-        "I couldn't tell which server you mean. DM me from a server we share, "
-        "or set your default with `/server`.",
-        ephemeral=True,
-    )
-    return False
+    # Only linking requires a guild. Other commands use the caller's Hevy
+    # account. Commands targeting another user check visibility separately.
+    return True
 
 
 bot.tree.interaction_check = _tree_interaction_check  # type: ignore[method-assign]
@@ -1524,22 +1487,6 @@ def _compute_streak_weeks(dates: list[date]) -> int:
     return streak
 
 
-def _new_prs_for_lifts(
-    guild_id: int, user_id: int, lifts: list[Lift]
-) -> list[tuple[Lift, float | None]]:
-    """Return the subset of ``lifts`` that set a new personal best for the
-    user, paired with the previous best (or None if it's the first entry).
-    Only considers positive weight (pure-BW 0kg entries don't celebrate)."""
-    prs: list[tuple[Lift, float | None]] = []
-    for lift in lifts:
-        if lift.weight_kg <= 0:
-            continue
-        prev = db.previous_best(guild_id, user_id, lift.equipment)
-        if prev is None or lift.weight_kg > prev:
-            prs.append((lift, prev))
-    return prs
-
-
 def _msg_guild_id(message: discord.Message) -> int:
     """The server a chat message logs to: its own guild, or — for a DM — the
     sender's effective server (their ``/server`` default, or the single server
@@ -1615,11 +1562,6 @@ async def _handle_bodyweight_message(
     except Exception:
         LOG.exception("Failed to store bodyweight for user %s", target_id)
         return
-
-    # Mirror it into Hevy (no-op unless the member linked an account and the
-    # setting is on). After the write and the acknowledgement, never before —
-    # the log is the source of truth and Hevy is the copy.
-    await _hevy_push_bodyweight(target_id, weight_kg)
 
     try:
         await message.add_reaction("✅")
@@ -3193,13 +3135,8 @@ def _command_tree_signature() -> str:
     cmds = sorted(bot.tree.get_commands(), key=lambda c: c.name)
     blob = json.dumps(
         {
+            "application": str(getattr(bot, "application_id", None) or ""),
             "scope": COMMAND_SCOPE,
-            # Derived from DEV_GUILD rather than a second global, so the
-            # reload_config rebind has only one name to keep correct. Kept as a
-            # STRING to match the pre-refactor `_gid` (which came straight from
-            # os.getenv): an int here would change the fingerprint for every
-            # existing install and force one spurious sync against Discord's
-            # daily-rate-limited command endpoint on upgrade.
             "guild": str(DEV_GUILD.id) if DEV_GUILD is not None else "",
             "cmds": [sig(c) for c in cmds],
         },
@@ -3212,19 +3149,17 @@ async def _sync_commands(*, force: bool = False) -> dict:
     """Sync the slash-command tree, skipping the network call when the command
     surface is unchanged since the last successful sync.
 
-    ``force`` overrides the skip (used by ``/sync``). Returns
+    ``force`` overrides the skip. Returns
     ``{"action": "skipped"|"guild"|"global", "count": int}``. The hash is only
     stored on a successful sync, so a failed sync is retried on the next
     ``on_ready``/reconnect rather than being silently marked done.
     """
-    if INTEGRATIONS_ONLY:
-        from .features import INTEGRATION_COMMANDS
-        for command in list(bot.tree.get_commands()):
-            if command.name not in INTEGRATION_COMMANDS:
-                bot.tree.remove_command(
-                    command.name,
-                    type=getattr(command, "type", discord.AppCommandType.chat_input),
-                )
+    for command in bot.tree.get_commands():
+        if command.name not in INTEGRATION_COMMANDS:
+            bot.tree.remove_command(
+                command.name,
+                type=getattr(command, "type", discord.AppCommandType.chat_input),
+            )
     signature = _command_tree_signature()
     if not force and db.meta_get(_CMD_SIG_KEY) == signature:
         LOG.info("Slash commands unchanged since last sync — skipping.")
@@ -3233,6 +3168,15 @@ async def _sync_commands(*, force: bool = False) -> dict:
         # Dev mode: instant, but only this one guild gets the commands.
         bot.tree.copy_global_to(guild=DEV_GUILD)
         synced = await bot.tree.sync(guild=DEV_GUILD)
+        # Withdraw global commands left by a previous deployment. Retain the
+        # local definitions for retries and future guild syncs.
+        definitions = bot.tree.get_commands()
+        bot.tree.clear_commands(guild=None)
+        try:
+            await bot.tree.sync()
+        finally:
+            for command in definitions:
+                bot.tree.add_command(command)
         action = "guild"
         LOG.info(
             "Synced %d slash commands to guild %s only "
@@ -3283,115 +3227,12 @@ async def on_ready() -> None:
         "Logged in as %s (id=%s) — gym-bot v%s",
         bot.user, bot.user.id if bot.user else "?", __version__,
     )
-    if INTEGRATIONS_ONLY:
-        for guild in bot.guilds:
-            db.set_guild_meta(guild.id, guild.name, guild.member_count or 0)
-        _start_ready_task("integration-member-names", _refresh_linked_member_names)
-    if ENABLE_PRESENCE_TRACKING:
-        LOG.info(
-            "Presence tracking ENABLED (privileged intents in use). "
-            "Make sure Presence + Server Members intents are toggled on "
-            "in the Discord Developer Portal."
-        )
     try:
         await _sync_commands()
     except Exception:  # pragma: no cover - discord runtime only
         LOG.exception("Failed to sync commands")
 
-    # Not gated on GYM_CHANNEL_IDS any more. That list narrows where the bot
-    # *listens*; when it's empty the bot listens everywhere — and the old gate
-    # read the empty list as "nowhere to catch up on", so the default config
-    # logged live in every channel and caught up in none of them.
-    if BACKFILL_ON_START:
-        _start_ready_task("startup-backfill", _run_startup_backfill)
-    else:
-        # No backfill to wait on — start auditing live data changes now.
-        db.audit_live = True
-    if not online_heartbeat.is_running():
-        online_heartbeat.start()
-
-    # Seed the dashboard message log from recent history (all channels), so the
-    # activity feed isn't empty on a fresh deploy. Independent of the lift/calorie
-    # backfill above and of GYM_CHANNEL_IDS.
-    if ENABLE_MESSAGE_LOGGING and MESSAGE_LOG_BACKFILL_DAYS > 0:
-        _start_ready_task("message-log-backfill", _backfill_message_logs)
-
-    if ENABLE_MEMBER_MIRROR:
-        LOG.info(
-            "Member/role mirroring ENABLED (Server Members intent in use). "
-            "Make sure the Server Members intent is toggled on in the Discord "
-            "Developer Portal."
-        )
-        _start_ready_task("member-mirror", _webui_sync_all_guilds)
-
-    if REMINDER_CHANNEL_ID and not weekly_reminder.is_running():
-        weekly_reminder.start()
-        LOG.info(
-            "Weekly reminder scheduled for %s %02d:%02d (%s) in channel %s",
-            _WEEKDAY_NAMES[REMINDER_WEEKDAY % 7],
-            REMINDER_HOUR, REMINDER_MINUTE, DISPLAY_TZ, REMINDER_CHANNEL_ID,
-        )
-
-    if BODYWEIGHT_REMINDER_CHANNEL_ID and not bodyweight_reminder.is_running():
-        bodyweight_reminder.start()
-        LOG.info(
-            "Bodyweight reminder scheduled for %s %02d:%02d (%s) in channel %s",
-            _WEEKDAY_NAMES[BODYWEIGHT_REMINDER_WEEKDAY % 7],
-            BODYWEIGHT_REMINDER_HOUR, BODYWEIGHT_REMINDER_MINUTE,
-            DISPLAY_TZ, BODYWEIGHT_REMINDER_CHANNEL_ID,
-        )
-
-    if not INTEGRATIONS_ONLY and not streak_saver_loop.is_running():
-        streak_saver_loop.start()
-        LOG.info("Streak-saver reminder loop started (15 min cadence)")
-
-    # Nightly backups moved to app/supervisor.py so they keep running even when
-    # this process is stopped, restarting or quarantined — which is exactly
-    # when a good snapshot matters most.
-
-    if DAILY_UPDATE_CHANNEL_ID and not daily_update.is_running():
-        daily_update.start()
-        LOG.info(
-            "Daily update scheduled for %02d:%02d (%s) in channel %s",
-            DAILY_UPDATE_HOUR, DAILY_UPDATE_MINUTE,
-            DISPLAY_TZ, DAILY_UPDATE_CHANNEL_ID,
-        )
-
-    if WEEKLY_REPORT_CHANNEL_ID and not weekly_report.is_running():
-        weekly_report.start()
-        LOG.info(
-            "Weekly report scheduled for %s %02d:%02d (%s) in channel %s",
-            _WEEKDAY_NAMES[WEEKLY_REPORT_WEEKDAY % 7],
-            WEEKLY_REPORT_HOUR, WEEKLY_REPORT_MINUTE,
-            DISPLAY_TZ, WEEKLY_REPORT_CHANNEL_ID,
-        )
-
-    if ENABLE_PRESENCE_TRACKING:
-        _seed_tracked_presence_snapshots()
-
-    if ENABLE_VOICE_TRACKING:
-        # Reconcile mute/deafen state for anyone already in a call, so time
-        # muted across the restart is attributed correctly.
-        try:
-            _seed_voice_state_snapshots()
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception("Failed to seed voice state snapshots")
-
-    if (
-        not REVO_DISABLED
-        and revo_client.available()
-        and not revo_attendance_poll.is_running()
-    ):
-        revo_attendance_poll.start()
-        LOG.info(
-            "Revo attendance poll scheduled every %d minutes",
-            REVO_POLL_MINUTES,
-        )
-
-    if _strava_enabled() and not strava_recovery_poll.is_running():
-        strava_recovery_poll.start()
-        LOG.info("Strava recovery scheduled at startup and every 15 minutes")
-
+    db.audit_live = True
     if _hevy_enabled() and not hevy_poll.is_running():
         hevy_poll.start()
         LOG.info(
@@ -3404,25 +3245,6 @@ async def on_ready() -> None:
                 "HEVY_FEED_CHANNEL_ID is unset — Hevy workouts will import as "
                 "lifts but won't be posted to any channel. Set it to enable the "
                 "workout feed."
-            )
-        await _hevy_announce_recanon()
-        if not INTEGRATIONS_ONLY:
-            await _announce_release_notes()
-
-    if _ha_enabled() and not ha_poll.is_running():
-        ha_poll.start()
-        alert_channel = _ha_alert_channel_id()
-        LOG.info(
-            "Home Assistant weigh-in poll scheduled every %d minutes for %d "
-            "connected member(s)%s",
-            HA_POLL_MINUTES, db.count_ha_servers(),
-            f" → <#{alert_channel}>" if alert_channel else "",
-        )
-        if not alert_channel:
-            LOG.warning(
-                "BODYWEIGHT_REMINDER_CHANNEL_ID is unset — Home Assistant "
-                "weigh-ins will be recorded as bodyweight but not announced "
-                "anywhere. Set it to enable the weigh-in alerts."
             )
 
 
@@ -4363,7 +4185,7 @@ async def _before_weekly_report() -> None:  # pragma: no cover - discord runtime
     await bot.wait_until_ready()
 
 
-@bot.tree.command(
+@app_commands.command(
     name="weekly_report",
     description="Post the weekly gym + calorie report for the past 7 days.",
 )
@@ -4961,439 +4783,6 @@ async def _message_media(message: discord.Message) -> str | None:
     return json.dumps(items) if items else None
 
 
-@bot.event
-async def on_message(message: discord.Message) -> None:
-    if INTEGRATIONS_ONLY:
-        # Explicit self-reported weigh-ins remain available without enabling
-        # general message logging, nutrition parsing or workout tracking.
-        if message.author.bot:
-            return
-        weight = _parse_bodyweight_message(message.content)
-        if weight is None:
-            return
-        gid = _msg_guild_id(message)
-        if not gid:
-            await message.reply(
-                "I couldn't log that — we don't share a server. "
-                "Try in a server I'm in.", mention_author=False,
-            )
-            return
-        if db.message_is_blacklisted(gid, message.author.id):
-            return
-        await _handle_bodyweight_message(message, message.author, weight)
-        return
-    # Message logging for the web dashboard. Logs every author (including bots,
-    # so the bot's own announcements show up, and blacklisted users — blacklist
-    # only blocks adding data, not logging) in every channel. Runs before the
-    # bot/guild and gym-channel gates. Failures here must never break handling.
-    if ENABLE_MESSAGE_LOGGING and message.guild is not None:
-        try:
-            media = await _message_media(message)
-            if message.content or media or message.stickers:
-                db.message_log_add(
-                    message.guild.id, message.author.id, message.content,
-                    channel_id=message.channel.id,
-                    channel_name=getattr(message.channel, "name", None),
-                    message_id=message.id,
-                    at=message.created_at,
-                    attachments=media,
-                )
-        except Exception:
-            LOG.exception("Failed to log message for activity feed")
-    if message.author.bot:
-        return
-    in_dm = message.guild is None
-    # Resolve which server this message logs to: its own guild, or — for a DM —
-    # the sender's effective server (their /server default, or the one server we
-    # share). This is what makes the freeform shortcuts work in DMs too.
-    gid = message.guild.id if message.guild else _effective_guild_for_dm(
-        message.author.id
-    )
-    # Ambiguous DM (in 2+ servers, no /server default): calories/protein/foods/
-    # bodyweight are all global, so we can still log those — attribute them to a
-    # deterministic shared server. Only the lift path (per-server) still asks for
-    # /server, guarded below.
-    dm_ambiguous = in_dm and gid is None
-    if dm_ambiguous:
-        gid = _dm_storage_guild(message.author.id)
-    if gid is None:
-        # DM with no shared server at all — nothing we can attribute it to.
-        # Nudge only when it looks like a real logging attempt.
-        if in_dm and _looks_like_log_attempt(message.content):
-            try:
-                await message.reply(
-                    "I couldn't log that — we don't share a server. Add me to "
-                    "your server (or join one I'm in), then try again.",
-                    mention_author=False,
-                )
-            except discord.HTTPException:
-                pass
-        return
-    # Blacklisted members can't add anything to the bot — their message is still
-    # logged above, but we ignore it for all data entry (lifts, calories,
-    # protein, bodyweight, saved foods) and prefix commands.
-    try:
-        if db.message_is_blacklisted(gid, message.author.id):
-            LOG.info(
-                "Blacklist: ignored message from %s in guild %s",
-                message.author.id, gid,
-            )
-            return
-    except Exception:
-        LOG.exception("Blacklist check failed in on_message")
-    # The gym-channel allow-list only restricts guilds that actually contain a
-    # listed channel — a server configured with specific channels stays focused
-    # there, while every OTHER server the bot is in scans all channels (so chat
-    # logging / saved-food shortcuts just work everywhere). DMs always go through.
-    if (
-        not in_dm and GYM_CHANNEL_IDS
-        and message.channel.id not in GYM_CHANNEL_IDS
-        and _guild_has_gym_channel(message.guild)
-    ):
-        await bot.process_commands(message)
-        return
-
-    guild_aliases = _custom_alias_map(gid)
-    if in_dm:
-        # DMs always log for the sender themselves — no @mention / nickname
-        # re-targeting (there's nobody else in a DM). Prefer their guild member
-        # object so we store their server nickname rather than their handle.
-        guild_obj = bot.get_guild(gid)
-        member = guild_obj.get_member(message.author.id) if guild_obj else None
-        target, content = (member or message.author), message.content
-    else:
-        target, content = _message_lift_target(message)
-        # Nickname-prefix targeting: "Sean bench 30kg" resolves to the user
-        # nicknamed Sean, exactly like a leading @mention would.
-        if target == message.author:
-            nick_target, nick_content = await _resolve_nickname_target(
-                message.content, message.guild
-            )
-            if nick_target is not None:
-                target, content = nick_target, nick_content
-
-    # Don't let anyone log *for* a blacklisted member either (e.g. "@dos 100kg"
-    # or a nickname-prefixed line). The author was already checked above.
-    target_id = int(getattr(target, "id", 0) or 0)
-    if (
-        target_id and target_id != message.author.id
-        and db.message_is_blacklisted(gid, target_id)
-    ):
-        LOG.info(
-            "Blacklist: ignored log targeting %s in guild %s", target_id, gid,
-        )
-        return
-
-    # Quick bodyweight update path: `bodyweight 100kg`, `body weight: 95.5`,
-    # `bw 80`, or `@dos bodyweight 100kg` (leading mention re-targets just
-    # like for lifts). Handled before parse_message so it doesn't get
-    # filtered out as bodyweight chatter.
-    bw_kg = _parse_bodyweight_message(content)
-    if bw_kg is not None:
-        await _handle_bodyweight_message(message, target, bw_kg)
-        await bot.process_commands(message)
-        return
-
-    # Backdating for nutrition logs: a trailing "yesterday" / "monday" /
-    # "3 days ago" / ISO date files the entry under that day. We strip just that
-    # phrase so the strict amount-only parsers below still match ("500c
-    # yesterday" -> "500c"); the original `content` is left untouched for the
-    # lift path, which does its own date resolution.
-    nut_dt, nut_content = _split_date_hint(
-        content, message.created_at.astimezone(DISPLAY_TZ),
-    )
-
-    # AI meal estimate: `~large big mac meal` asks Gemini to guess calories
-    # and protein, then logs them. Attach a photo and a bare `~` is enough —
-    # the picture is the description, and a caption on top is extra context.
-    # The `~` prefix is an explicit opt-in per message (a double `~~` is
-    # Discord strikethrough, not an estimate), which is what keeps progress
-    # pics and whiteboard shots out of the vision model. The handler falls
-    # through silently when the user isn't calorie-tracking or AI isn't
-    # configured; the length floor now lives with it, since it depends on
-    # whether there's a photo to fall back on.
-    if nut_content.startswith("~") and not nut_content.startswith("~~"):
-        handled = await _handle_estimate_message(
-            message, target, nut_content.lstrip("~ ").strip(),
-            logged_at=nut_dt,
-        )
-        if handled:
-            await bot.process_commands(message)
-            return
-
-    # Quick calorie logging path: `650kcal`, `200 cal toastie`, `2700kj`,
-    # or `@user 650kcal` to log for someone else. The unit is mandatory
-    # (kcal/cal/kj) so plain lift numbers never match this branch. A scale
-    # token (`2700kj 110g`) logs a per-100g label at the serving eaten; the
-    # note records what it was scaled by so the card can show its working.
-    cal_hit = calories.parse_chat_message(nut_content)
-    if cal_hit is not None:
-        cal_kcal, cal_unit, cal_note = cal_hit
-        await _handle_calorie_message(
-            message, target, cal_kcal, cal_unit,
-            cal_note or nutrition.chat_scale_note(nut_content),
-            logged_at=nut_dt,
-        )
-        await bot.process_commands(message)
-        return
-
-    # Saved-food shortcut: a message that's exactly one of the target's saved
-    # foods ("coffee", "2 protein shake") logs that food's calories. Gated on
-    # the user actually tracking + the name being defined, so normal chatter
-    # falls through to the lift parser. Try the full text first so a food named
-    # with a weekday/"today" word isn't mistaken for a date hint; only then the
-    # hint-stripped version, which backdates it.
-    food_hit = _match_calorie_food(message, target, content)
-    food_dt = None
-    if food_hit is None and nut_dt is not None:
-        food_hit = _match_calorie_food(message, target, nut_content)
-        food_dt = nut_dt
-    if food_hit is not None:
-        await _handle_calorie_food_message(
-            message, target, *food_hit, logged_at=food_dt,
-        )
-        await bot.process_commands(message)
-        return
-
-    # Saved-meal shortcut: same idea as foods, but for named bundles
-    # ("breakfast" = coffee + oats + shake) logged as one entry.
-    meal_hit = _match_calorie_meal(message, target, content)
-    meal_dt = None
-    if meal_hit is None and nut_dt is not None:
-        meal_hit = _match_calorie_meal(message, target, nut_content)
-        meal_dt = nut_dt
-    if meal_hit is not None:
-        await _handle_calorie_meal_message(
-            message, target, *meal_hit, logged_at=meal_dt,
-        )
-        await bot.process_commands(message)
-        return
-
-    # Protein chat shortcut: `40p`, `40g protein`, `protein 40`. Requires an
-    # explicit protein marker so a bare number/weight never matches.
-    protein_grams = protein_mod.parse_protein_chat_message(nut_content)
-    if protein_grams is not None:
-        await _handle_protein_message(
-            message, target, protein_grams, logged_at=nut_dt,
-            note=nutrition.chat_scale_note(nut_content),
-        )
-        await bot.process_commands(message)
-        return
-
-    # Combined log: a message carrying BOTH a calorie and a protein amount,
-    # e.g. `500c and 40p`. Only fires when both tokens are present. This is
-    # where per-100g posts land — a panel gives both macros, so `895kj 14.7p
-    # 110g` scales the pair together off one stated serving.
-    combined = nutrition.parse_combined(nut_content)
-    if combined is not None:
-        await _handle_combined_nutrition(
-            message, target, *combined, logged_at=nut_dt,
-            basis=nutrition.chat_scale_note(nut_content),
-        )
-        await bot.process_commands(message)
-        return
-
-    # Native cardio shortcut: the whole message must be a structured list of
-    # recognised cardio activities, so normal chat that merely mentions
-    # "15 minutes" is ignored. Examples:
-    #   15 mins elliptical lv12, 30mins on stair master lv10
-    #   15mins on treadmill 10 degrees 10 speed
-    cardio_segments = cardio.parse_chat_message(nut_content)
-    if cardio_segments is not None:
-        await _handle_cardio_message(
-            message, target, cardio_segments, logged_at=nut_dt,
-        )
-        await bot.process_commands(message)
-        return
-
-    # Every nutrition path missed. If the message was clearly *aiming* at a
-    # food log, say so rather than falling through in silence: auto-logging is
-    # all-or-nothing, and a miss is indistinguishable from a hit until the
-    # day's total comes up short. Gated on the target actually tracking, and
-    # on nothing word-shaped being left over, so ordinary chat is never nagged.
-    hint = nutrition.near_miss(nut_content)
-    # `_msg_guild_id`, not `gid`: it resolves the same storage server the
-    # nutrition handlers look their goals up in, including in an ambiguous DM.
-    if hint is not None and _is_nutrition_tracking(_msg_guild_id(message), target):
-        try:
-            await message.add_reaction("❓")
-        except discord.HTTPException:
-            pass
-        try:
-            await message.reply(f"❓ {hint}", mention_author=False)
-        except discord.HTTPException:
-            pass
-        await bot.process_commands(message)
-        return
-
-    lifts = parse_message(content, custom_aliases=guild_aliases)
-    lifts, rejected_lifts = _split_reasonable_lifts(lifts)
-    # We got past every (global) nutrition path without a match. Lifts are
-    # per-server, so in an ambiguous DM we can't tell which server to credit —
-    # ask the user to pick one rather than guess. Nutrition already worked above.
-    if dm_ambiguous and lifts and _should_auto_store(lifts):
-        try:
-            await message.reply(
-                "I can log calories, protein and bodyweight from a DM anywhere, "
-                "but **lifts** are per-server — set which one with `/server`, "
-                "then re-post.",
-                mention_author=False,
-            )
-        except discord.HTTPException:
-            pass
-        await bot.process_commands(message)
-        return
-    # Backdated logging: phrases like "yesterday", "3 days ago", "monday",
-    # or an ISO date in the message override the message's own timestamp
-    # so a workout posted the morning after still files under the prior day.
-    backdated_at = _resolve_date_hint(
-        content, message.created_at.astimezone(DISPLAY_TZ),
-    )
-    # Auto-store when either:
-    #  * the message is a clear "stats dump" (>= MIN_LIFTS_FOR_AUTO lifts), or
-    #  * at least one lift was parsed with an explicit unit (kg / plates / BW+),
-    #    which is a strong enough signal on its own (e.g. "Bench 100kg today").
-    should_store = _should_auto_store(lifts)
-    if lifts and should_store:
-        # Detect PRs BEFORE inserting, so we can compare against the prior state.
-        guild_id = _msg_guild_id(message)
-        target_user_id = int(getattr(target, "id"))
-        prs = _new_prs_for_lifts(guild_id, target_user_id, lifts)
-
-        inserted = await _store_lifts(
-            message, lifts, target, logged_at=backdated_at,
-        )
-        if inserted > 0:
-            try:
-                await message.add_reaction("✅")
-            except discord.HTTPException:
-                pass
-            # Extra hype reaction when the post contained a PR — gives a
-            # visible signal in the channel that something special just
-            # happened, without spamming a second bot reply.
-            if prs:
-                try:
-                    await message.add_reaction("🎉")
-                except discord.HTTPException:
-                    pass
-            # Check goal hits (PRs that meet or beat the user's goal).
-            goal_hits = _check_goal_hits(guild_id, target_user_id, prs)
-
-            # Reply with a short confirmation so the user can see exactly
-            # what the bot understood from their message. Look up the target
-            # lifter's latest bodyweight once so we can tag bodyweight-relative
-            # lifts (assisted pull-ups, weighted dips, etc.) with their true
-            # load — the suffix is a no-op for everyone else.
-            target_bw = _user_bodyweight(guild_id, target_user_id)
-            backdate_note = ""
-            if backdated_at is not None:
-                msg_local_date = message.created_at.astimezone(DISPLAY_TZ).date()
-                used_local_date = backdated_at.astimezone(DISPLAY_TZ).date()
-                if used_local_date != msg_local_date:
-                    backdate_note = (
-                        f" _(logged for {used_local_date.strftime('%Y-%m-%d')})_"
-                    )
-            try:
-                if len(lifts) == 1:
-                    lift = lifts[0]
-                    reply = (
-                        f"Added **{_format_weight(lift.weight_kg, lift.bodyweight_add)}"
-                        f"{_true_weight_suffix(lift.equipment, lift.weight_kg, lift.bodyweight_add, target_bw)}**"
-                        f" to **{lift.equipment}**"
-                        f"{_target_suffix(message.author, target)}."
-                    )
-                else:
-                    lines = [
-                        f"Added {_plural(inserted, 'lift')}"
-                        f"{_target_suffix(message.author, target)}:"
-                    ]
-                    lines.extend(_format_lift_lines(lifts, bodyweight=target_bw))
-                    reply = "\n".join(lines)
-                if backdate_note:
-                    reply = reply + backdate_note
-                # A third of stored lifts carry no rep count (347 of 1053 on
-                # real data), which starves the 1RM estimates. One gentle line,
-                # only when the whole message went in rep-less, and never on a
-                # PR post — that moment belongs to the celebration.
-                if not prs and all(l.reps is None for l in lifts):
-                    reply += (
-                        "\n-# Tip: add reps — `bench 100kg x5` — and "
-                        "estimated-1RM charts get much sharper."
-                    )
-                if prs:
-                    pr_lines = ["", "🎉 **New PR!**"]
-                    for lift, prev in prs:
-                        true_suf = _true_weight_suffix(
-                            lift.equipment, lift.weight_kg,
-                            lift.bodyweight_add, target_bw,
-                        )
-                        if prev is None:
-                            pr_lines.append(
-                                f"• **{lift.equipment}**: first logged at "
-                                f"{_format_weight(lift.weight_kg, lift.bodyweight_add)}"
-                                f"{true_suf}"
-                            )
-                        else:
-                            gain = lift.weight_kg - prev
-                            pr_lines.append(
-                                f"• **{lift.equipment}**: "
-                                f"{_format_weight(prev, lift.bodyweight_add)} → "
-                                f"{_format_weight(lift.weight_kg, lift.bodyweight_add)}"
-                                f"{true_suf} "
-                                f"(+{gain:g}kg)"
-                            )
-                    reply += "\n" + "\n".join(pr_lines)
-                if goal_hits:
-                    reply += "\n\n🎯 **Goal hit!**"
-                    for eq, tgt, bw in goal_hits:
-                        reply += (
-                            f"\n• **{eq}** — target "
-                            f"{_format_weight(tgt, bw)} reached "
-                            "(goal cleared)"
-                        )
-                reply += _rejected_lifts_note(rejected_lifts)
-                reply += (
-                    "\n-# React ❌ to this reply if I got it wrong — "
-                    "the logger or target lifter can undo this entry."
-                )
-                sent = await message.reply(reply, mention_author=False)
-                try:
-                    db.track_reply(
-                        reply_message_id=sent.id,
-                        guild_id=guild_id,
-                        user_id=message.author.id,
-                        message_id=message.id,
-                        lift_ids=None,
-                        target_user_id=target_user_id,
-                    )
-                except Exception:  # pragma: no cover - non-critical
-                    LOG.exception("Failed to track reply for undo")
-            except discord.HTTPException:
-                pass
-            LOG.info(
-                "Stored %d lifts from %s in #%s",
-                inserted, target, message.channel,
-            )
-        else:
-            # Lifts were detected but every one was a duplicate — give a quiet
-            # signal so the author knows the bot saw it but didn't re-store.
-            try:
-                await message.add_reaction("🔁")
-            except discord.HTTPException:
-                pass
-    elif rejected_lifts:
-        try:
-            await message.add_reaction("⚠️")
-            await message.reply(
-                _rejected_lifts_note(rejected_lifts).lstrip(),
-                mention_author=False,
-            )
-        except discord.HTTPException:
-            pass
-
-    await bot.process_commands(message)
-
-
 # A day of logs is a handful of messages; this caps the blast radius if a
 # backfill or a bulk delete ever points at one. Anything past it is left alone
 # and logged, rather than quietly editing a hundred messages.
@@ -5804,165 +5193,6 @@ async def _handle_calorie_edit(
     return True
 
 
-@bot.event
-async def on_message_edit(
-    before: discord.Message, after: discord.Message,
-) -> None:
-    """Re-parse edited gym posts so corrections flow into the DB."""
-    if INTEGRATIONS_ONLY:
-        return
-    # Keep the message log faithful to the current message: reflect edited text
-    # and any media added/swapped by the edit. Runs for every author (bots too)
-    # and channel, before the gym-post gates below, mirroring on_message's logger.
-    if ENABLE_MESSAGE_LOGGING and after.guild is not None:
-        try:
-            media = await _message_media(after)
-            # Ensure a row exists (edits can predate logging), then overwrite it.
-            db.message_log_add(
-                after.guild.id, after.author.id, after.content,
-                channel_id=after.channel.id,
-                channel_name=getattr(after.channel, "name", None),
-                message_id=after.id, at=after.created_at, attachments=media,
-            )
-            db.message_log_update_content(
-                after.guild.id, after.id, after.content, media,
-                edited_at=after.edited_at,
-            )
-        except Exception:
-            LOG.exception("Failed to log message edit for activity feed")
-    if after.author.bot or not after.guild:
-        return
-    if GYM_CHANNEL_IDS and after.channel.id not in GYM_CHANNEL_IDS:
-        return
-    if before.content == after.content:
-        return  # ignore embed/attachment-only edits for the lift re-parse
-
-    guild_id = after.guild.id
-    # Blacklisted members can't add anything to the bot — including by *editing*
-    # a message into a lift/calorie (mirrors the on_message gate).
-    if db.message_is_blacklisted(guild_id, after.author.id):
-        LOG.info(
-            "Blacklist: ignored edit from %s in guild %s",
-            after.author.id, guild_id,
-        )
-        return
-    aliases = _custom_alias_map(guild_id)
-    target, content = _message_lift_target(after)
-    # Nickname-prefix targeting consistent with on_message.
-    if target == after.author and after.guild:
-        nick_target, nick_content = await _resolve_nickname_target(
-            after.content, after.guild
-        )
-        if nick_target is not None:
-            target, content = nick_target, nick_content
-    target_user_id = int(getattr(target, "id"))
-    # ...and not *for* a blacklisted member either.
-    if (
-        target_user_id != after.author.id
-        and db.message_is_blacklisted(guild_id, target_user_id)
-    ):
-        LOG.info(
-            "Blacklist: ignored edit targeting %s in guild %s",
-            target_user_id, guild_id,
-        )
-        return
-    # Editing a post is a fresh signal of intent — clear any prior
-    # backfill suppression so the corrected version can be re-imported.
-    db.unsuppress_message(guild_id, after.id)
-    # Calorie logs reconcile separately (units/totals), before the lift path.
-    if await _handle_calorie_edit(after, target, content):
-        return
-    db.retarget_replies_for_message(guild_id, after.id, target_user_id)
-    new_lifts = parse_message(content, custom_aliases=aliases)
-    new_lifts, _rejected = _split_reasonable_lifts(new_lifts)
-    existing_rows = db.lifts_for_message(guild_id, after.id)
-    wrong_target_ids = [
-        int(row["id"]) for row in existing_rows
-        if int(row["user_id"]) != target_user_id
-    ]
-    retargeted_removed = db.delete_lifts_by_ids(
-        guild_id, None, wrong_target_ids,
-    )
-    existing_rows = [
-        row for row in existing_rows if int(row["user_id"]) == target_user_id
-    ]
-    existing = {r["equipment"]: r for r in existing_rows}
-    should_store = _should_auto_store(new_lifts)
-
-    if not existing and not should_store:
-        if retargeted_removed:
-            try:
-                await after.add_reaction("✏️")
-            except discord.HTTPException:
-                pass
-        return
-
-    if existing and new_lifts and not should_store:
-        new_lifts = [
-            lift for lift in new_lifts
-            if lift.structured and lift.equipment in existing
-        ]
-
-    if not new_lifts:
-        removed = retargeted_removed + db.delete_lifts_by_ids(
-            guild_id, target_user_id, [int(r["id"]) for r in existing_rows]
-        )
-        if removed:
-            try:
-                await after.add_reaction("✏️")
-            except discord.HTTPException:
-                pass
-            LOG.info(
-                "Edit removed all stored lifts from message %s in #%s: -%d",
-                after.id, after.channel, removed,
-            )
-        return
-
-    fresh: list[Lift] = []
-    updated = 0
-    parsed_equipment = {lift.equipment for lift in new_lifts}
-    stale_ids = [
-        int(row["id"])
-        for equipment, row in existing.items()
-        if equipment not in parsed_equipment
-    ]
-    removed = retargeted_removed + db.delete_lifts_by_ids(
-        guild_id, target_user_id, stale_ids,
-    )
-
-    for lift in new_lifts:
-        prev = existing.get(lift.equipment)
-        if prev is None:
-            fresh.append(lift)
-            continue
-        if abs(prev["weight_kg"] - lift.weight_kg) > 1e-6 or \
-                bool(prev["bw"]) != lift.bodyweight_add:
-            db.update_lift_weight(
-                int(prev["id"]), lift.weight_kg, lift.bodyweight_add,
-                getattr(lift, "reps", None),
-            )
-            updated += 1
-
-    inserted = 0
-    if fresh:
-        inserted = await _store_lifts(
-            after, fresh, target,
-            logged_at=_resolve_date_hint(
-                content, after.created_at.astimezone(DISPLAY_TZ),
-            ),
-        )
-
-    if inserted or updated or removed:
-        try:
-            await after.add_reaction("✏️")
-        except discord.HTTPException:
-            pass
-        LOG.info(
-            "Edit applied to message %s in #%s: +%d new, %d updated, -%d removed",
-            after.id, after.channel, inserted, updated, removed,
-        )
-
-
 def _check_goal_hits(
     guild_id: int, user_id: int,
     prs: list[tuple[Lift, float | None]],
@@ -6164,38 +5394,6 @@ async def _handle_nutrition_reaction_undo(
             pass
 
 
-@bot.event
-async def on_raw_message_delete(
-    payload: discord.RawMessageDeleteEvent,
-) -> None:  # pragma: no cover - discord runtime
-    """Flag a deleted message in the log instead of dropping it.
-
-    Uses the *raw* event so it fires even for messages that aren't in the
-    gateway cache (e.g. older posts). The content and any downloaded media are
-    kept — we only stamp ``deleted_at`` so the dashboard can show it was removed.
-    """
-    if not ENABLE_MESSAGE_LOGGING or payload.guild_id is None:
-        return
-    try:
-        db.message_log_mark_deleted(payload.guild_id, payload.message_id)
-    except Exception:
-        LOG.exception("Failed to flag deleted message in log")
-
-
-@bot.event
-async def on_raw_bulk_message_delete(
-    payload: discord.RawBulkMessageDeleteEvent,
-) -> None:  # pragma: no cover - discord runtime
-    """Flag a bulk deletion (channel purge / moderation sweep) in the log."""
-    if not ENABLE_MESSAGE_LOGGING or payload.guild_id is None:
-        return
-    for mid in payload.message_ids:
-        try:
-            db.message_log_mark_deleted(payload.guild_id, mid)
-        except Exception:
-            LOG.exception("Failed to flag bulk-deleted message in log")
-
-
 async def _handle_cardio_reaction_undo(
     payload: discord.RawReactionActionEvent,
 ) -> bool:
@@ -6244,96 +5442,6 @@ async def _handle_cardio_reaction_undo(
         except discord.HTTPException:
             pass
     return True
-
-
-@bot.event
-async def on_raw_reaction_add(
-    payload: discord.RawReactionActionEvent,
-) -> None:
-    """Logger-or-target reaction undo for a tracked bot reply."""
-    if payload.user_id == (bot.user.id if bot.user else 0):
-        return
-    if str(payload.emoji) not in ("❌", "✖️", "🚫"):
-        return
-    if INTEGRATIONS_ONLY:
-        await _handle_ha_reaction_undo(payload)
-        return
-    rec = db.get_reply(payload.message_id)
-    if rec is None:
-        # Not a lift reply — maybe cardio, a Home Assistant weigh-in, or a
-        # calorie reply.
-        if await _handle_cardio_reaction_undo(payload):
-            return
-        # Weigh-ins go first because they are identified by a tracking row or by
-        # their own embed footer, so they can decline cleanly; the nutrition
-        # handler resolves via the reply's *referenced* message and has no such
-        # signal to bow out on.
-        if await _handle_ha_reaction_undo(payload):
-            return
-        await _handle_nutrition_reaction_undo(payload)
-        return
-    target_user_id = int(rec["target_user_id"])
-    allowed = {int(rec["user_id"]), target_user_id} | ADMIN_USER_IDS
-    if payload.user_id not in allowed:
-        return  # Someone else tried to undo — ignore silently.
-
-    # Race protection: claim the reply by deleting its tracking row first.
-    # If two ❌ reactions land at once, only one gets rowcount==1 and goes
-    # on to delete the lifts; the other no-ops.
-    if db.delete_reply(payload.message_id) == 0:
-        return
-
-    guild_id = rec["guild_id"]
-    removed = 0
-    if rec["lift_ids"]:
-        ids = [int(x) for x in rec["lift_ids"].split(",") if x]
-        removed = db.delete_lifts_by_ids(
-            guild_id, target_user_id, ids, actor_id=payload.user_id,
-        )
-    elif rec["message_id"] is not None:
-        removed = db.delete_lifts_for_message(
-            guild_id, target_user_id, rec["message_id"],
-            actor_id=payload.user_id,
-        )
-    # Always suppress, even when removed==0: the user's clear intent is
-    # "don't keep this post". If the rows were already gone (e.g. a prior
-    # /undo), a future backfill could still re-import the same source
-    # message without this guard.
-    if rec["message_id"] is not None:
-        db.suppress_message(guild_id, int(rec["message_id"]))
-
-    channel = bot.get_channel(payload.channel_id)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(payload.channel_id)
-        except discord.HTTPException:
-            return
-    try:
-        reply_msg = await channel.fetch_message(payload.message_id)
-    except discord.HTTPException:
-        return
-    by_admin = (
-        payload.user_id in ADMIN_USER_IDS
-        and payload.user_id not in {int(rec["user_id"]), target_user_id}
-    )
-    actor = "an admin" if by_admin else "the user"
-    note = (
-        f"↩️ Undid {_plural(removed, 'stored lift')} at {actor}'s request."
-        if removed
-        else "↩️ Nothing to undo (already removed)."
-    )
-    try:
-        await reply_msg.edit(content=f"{reply_msg.content}\n\n{note}")
-    except discord.HTTPException:
-        pass
-    # Also drop the original gym post's ✅ reaction so the visual state
-    # matches reality.
-    if rec["message_id"]:
-        try:
-            original = await channel.fetch_message(rec["message_id"])
-            await original.remove_reaction("✅", bot.user)  # type: ignore[arg-type]
-        except discord.HTTPException:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -6422,7 +5530,7 @@ def _personal_bests_card(
     return embed
 
 
-@bot.tree.command(name="stats", description="Show a user's personal bests.")
+@app_commands.command(name="stats", description="Show a user's personal bests.")
 @app_commands.describe(user="The user to look up (defaults to you).")
 async def stats_cmd(
     interaction: discord.Interaction, user: discord.Member | None = None
@@ -6442,7 +5550,7 @@ async def stats_cmd(
     )
 
 
-@bot.tree.command(name="progress", description="Show monthly progression on one lift.")
+@app_commands.command(name="progress", description="Show monthly progression on one lift.")
 @app_commands.describe(
     equipment="Equipment / lift name",
     user="The user to look up (defaults to you).",
@@ -6504,7 +5612,7 @@ async def progress_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="leaderboard", description="Top lifters for an equipment.")
+@app_commands.command(name="leaderboard", description="Top lifters for an equipment.")
 @app_commands.describe(equipment="Equipment / lift name")
 @app_commands.autocomplete(equipment=_equipment_autocomplete)
 async def leaderboard_cmd(
@@ -6579,7 +5687,7 @@ async def leaderboard_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="bodyweight",
     description="Record your current bodyweight (or view it if no weight given).",
 )
@@ -6644,7 +5752,6 @@ async def bodyweight_cmd(
         actor_name=_display_name(interaction.user),
         update_protein_target=not INTEGRATIONS_ONLY,
     )
-    await _hevy_push_bodyweight(target.id, weight_kg)
     suffix = _target_suffix(interaction.user, target)
     protein_line = (
         f"\n🥩 Protein max updated to {protein_grams} g (tied to bodyweight)."
@@ -6672,7 +5779,7 @@ async def bodyweight_cmd(
         await interaction.followup.send(reply_text)
 
 
-@bot.tree.command(name="log", description="Manually log a single lift.")
+@app_commands.command(name="log", description="Manually log a single lift.")
 @app_commands.describe(
     equipment="Equipment / lift name",
     weight_kg="Weight in kg (use 0 with bodyweight=True for pure BW work)",
@@ -6835,7 +5942,7 @@ async def log_cmd(
         )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="history",
     description="Timeline of every logged entry for one lift.",
 )
@@ -6907,7 +6014,7 @@ async def history_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="parse",
     description="Reparse a message by ID in this channel and store detected lifts.",
 )
@@ -6956,7 +6063,7 @@ async def parse_cmd(
     await interaction.response.send_message("\n".join(lines))
 
 
-@bot.tree.command(
+@app_commands.command(
     name="machine",
     description="Timeline of everyone's entries for one lift.",
 )
@@ -7008,7 +6115,7 @@ async def machine_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="sync",
     description="(Owner) Force a re-sync of the bot's slash commands with Discord.",
 )
@@ -7041,7 +6148,7 @@ async def sync_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(name="version", description="Show the bot's version info.")
+@app_commands.command(name="version", description="Show the bot's version info.")
 async def version_cmd(interaction: discord.Interaction) -> None:
     if REMINDER_CHANNEL_ID:
         reminder_line = (
@@ -7084,7 +6191,7 @@ async def version_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(name="ping", description="Check the bot's latency.")
+@app_commands.command(name="ping", description="Check the bot's latency.")
 async def ping_cmd(interaction: discord.Interaction) -> None:
     # Gateway (websocket) latency reported by discord.py, in ms.
     gateway_ms = round(bot.latency * 1000)
@@ -7124,7 +6231,7 @@ async def _server_autocomplete(
     return out
 
 
-@bot.tree.command(
+@app_commands.command(
     name="server",
     description="Pick which server your DM commands use (when you share several with me).",
 )
@@ -7186,7 +6293,7 @@ async def server_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="backfill",
     description="Rescan this channel's recent history for missed lifts and logs.",
 )
@@ -7258,7 +6365,7 @@ async def _scan_channel_for_undone_messages(
     return scanned, source_ids
 
 
-@bot.tree.command(
+@app_commands.command(
     name="cleanup_resurrected",
     description=(
         "Admin: remove lifts that a backfill re-added after they were undone."
@@ -7406,7 +6513,7 @@ async def _send_chunked_followup(
         await interaction.followup.send("\n".join(buf), ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="suppress_message",
     description="Admin: mark a source post id as 'do not import'.",
 )
@@ -7458,7 +6565,7 @@ async def suppress_message_cmd(
 # Thin wrappers over the same handlers as /parse, /suppress_message and /stats.
 
 
-@bot.tree.context_menu(name="Log lifts from this")
+@app_commands.context_menu(name="Log lifts from this")
 async def ctx_log_lifts(
     interaction: discord.Interaction, message: discord.Message,
 ) -> None:
@@ -7491,7 +6598,7 @@ async def ctx_log_lifts(
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.context_menu(name="Ignore (not a lift)")
+@app_commands.context_menu(name="Ignore (not a lift)")
 async def ctx_suppress_message(
     interaction: discord.Interaction, message: discord.Message,
 ) -> None:
@@ -7517,7 +6624,7 @@ async def ctx_suppress_message(
     )
 
 
-@bot.tree.context_menu(name="Gym stats")
+@app_commands.context_menu(name="Gym stats")
 async def ctx_gym_stats(
     interaction: discord.Interaction, member: discord.Member,
 ) -> None:
@@ -7544,7 +6651,7 @@ async def ctx_gym_stats(
 _DB_DUMP_OWNER_ID = 1072114272064262154
 
 
-@bot.tree.command(
+@app_commands.command(
     name="db_dump",
     description="Owner only: DM yourself a copy of the live SQLite database.",
 )
@@ -7642,7 +6749,7 @@ async def db_dump_cmd(interaction: discord.Interaction) -> None:
                 pass
 
 
-@bot.tree.command(
+@app_commands.command(
     name="chat_dump",
     description="Owner only: DM yourself a transcript of recent channel messages.",
 )
@@ -7770,7 +6877,7 @@ async def chat_dump_cmd(
             pass
 
 
-@bot.tree.command(
+@app_commands.command(
     name="purge",
     description="Delete every row for a specific equipment name.",
 )
@@ -7830,7 +6937,7 @@ async def purge_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="rename",
     description="Re-label rows from one equipment name to another (yours, someone else's, or guild-wide).",
 )
@@ -7954,7 +7061,7 @@ async def rename_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="delete_entry",
     description="Delete one day's entries for a lift (yours by default).",
 )
@@ -8001,7 +7108,7 @@ async def delete_entry_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="change_weight",
     description="Change the latest matching weight for you or another user.",
 )
@@ -8066,7 +7173,7 @@ async def change_weight_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="swap_weights",
     description="Swap weights between two latest matching lift entries.",
 )
@@ -8383,7 +7490,7 @@ def _help_sections() -> dict[str, discord.Embed]:
     return sections
 
 
-@bot.tree.command(name="help", description="Show what this bot can do.")
+@app_commands.command(name="help", description="Show what this bot can do.")
 async def help_cmd(interaction: discord.Interaction) -> None:
     if INTEGRATIONS_ONLY:
         await interaction.response.send_message(
@@ -8410,7 +7517,7 @@ async def help_cmd(interaction: discord.Interaction) -> None:
         view._message = await interaction.original_response()
 
 
-@bot.tree.command(
+@app_commands.command(
     name="summary",
     description="A profile overview: totals, top PRs, most trained, biggest gains.",
 )
@@ -8482,7 +7589,7 @@ async def summary_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="recent",
     description="Show a user's most recent lift entries.",
 )
@@ -8515,7 +7622,7 @@ async def recent_cmd(
     await interaction.response.send_message("\n".join(lines))
 
 
-@bot.tree.command(
+@app_commands.command(
     name="export_lifts",
     description="Export every logged lift for a user as a CSV attachment.",
 )
@@ -8574,7 +7681,7 @@ async def export_lifts_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="plates",
     description="Calculate the plate breakdown for a target barbell weight.",
 )
@@ -8682,7 +7789,7 @@ def _compute_attendance_streak(row) -> tuple[int, int] | None:
     return daily_streak(attended, now_local.date())
 
 
-@bot.tree.command(
+@app_commands.command(
     name="streak",
     description="Show a user's training streaks (daily = Revo gym attendance).",
 )
@@ -8766,7 +7873,7 @@ async def streak_cmd(
     await respond(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="tonnage",
     description="Total weight moved by a user over a recent window.",
 )
@@ -8814,7 +7921,7 @@ async def tonnage_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="session",
     description="Show a user's most recent training session.",
 )
@@ -8870,7 +7977,7 @@ async def session_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="projection",
     description="Estimate when you'll hit a goal weight at your current pace.",
 )
@@ -8940,7 +8047,7 @@ async def projection_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="checkin",
     description="Generate a copy/paste gym stats check-in template.",
 )
@@ -8988,7 +8095,7 @@ async def checkin_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="stale",
     description="Show lifts a user has not updated recently.",
 )
@@ -9040,7 +8147,7 @@ async def stale_cmd(
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="undo",
     description="Remove your most recently logged entry (or the last N).",
 )
@@ -9089,7 +8196,7 @@ async def undo_cmd(
     await interaction.response.send_message(msg, ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="compare",
     description="Compare personal bests between you and another user.",
 )
@@ -9188,7 +8295,7 @@ async def compare_cmd(
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="serverstats",
     description="Server-wide totals, top lifters, and most popular equipment.",
 )
@@ -9242,7 +8349,7 @@ async def serverstats_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="export",
     description="Export lifts as a CSV file.",
 )
@@ -9282,7 +8389,7 @@ async def export_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="aliases",
     description="Show the spellings the bot accepts for an equipment name.",
 )
@@ -9323,7 +8430,7 @@ async def aliases_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="equipment_list",
     description="List every equipment name the bot knows about.",
 )
@@ -9344,7 +8451,7 @@ async def equipment_list_cmd(interaction: discord.Interaction) -> None:
 # ---------------------------------------------------------------------------
 
 
-@bot.tree.command(
+@app_commands.command(
     name="goal_set",
     description="Set a personal weight goal for a lift.",
 )
@@ -9389,7 +8496,7 @@ async def goal_set_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="goal_remove",
     description="Remove one of your goals.",
 )
@@ -9411,7 +8518,7 @@ async def goal_remove_cmd(
         )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="goals",
     description="Show a user's active goals and progress.",
 )
@@ -9462,7 +8569,7 @@ async def goals_cmd(
 # ---------------------------------------------------------------------------
 
 
-@bot.tree.command(
+@app_commands.command(
     name="alias_add",
     description="Teach the bot a custom name for a lift.",
 )
@@ -9497,7 +8604,7 @@ async def alias_add_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="alias_remove",
     description="Remove a custom alias.",
 )
@@ -9517,7 +8624,7 @@ async def alias_remove_cmd(
         )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="alias_list",
     description="List custom aliases configured in this server.",
 )
@@ -9541,7 +8648,7 @@ async def alias_list_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="daily_update",
     description="Post a daily gym recap for this server.",
 )
@@ -9571,7 +8678,7 @@ async def daily_update_cmd(
 # ---------------------------------------------------------------------------
 
 
-@bot.tree.command(
+@app_commands.command(
     name="overview",
     description="Show consistency and progress for one user's lift.",
 )
@@ -10374,7 +9481,7 @@ def _attachment_retryable(exc: discord.HTTPException) -> bool:
     return getattr(exc, "status", None) in {400, 403, 413}
 
 
-@bot.tree.command(
+@app_commands.command(
     name="graph",
     description="Plot a lift's daily-best progress as a PNG chart.",
 )
@@ -10457,7 +9564,7 @@ async def graph_cmd(
 # ---------------------------------------------------------------------------
 
 
-@bot.tree.command(
+@app_commands.command(
     name="bodyweight_history",
     description="List your recorded bodyweight measurements.",
 )
@@ -10522,7 +9629,7 @@ async def bodyweight_history_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="bodyweight_graph",
     description="Plot your bodyweight history as a PNG chart.",
 )
@@ -10655,7 +9762,7 @@ def _bodyweight_goal_status(user_id: int, display_name: str) -> str:
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="bodyweight_goal",
     description="Set a bodyweight target and see your projected ETA from the trend.",
 )
@@ -11838,7 +10945,7 @@ async def _revo_state_autocomplete(
     return [app_commands.Choice(name=s, value=s) for s in matched[:25]]
 
 
-@bot.tree.command(
+@app_commands.command(
     name="busy",
     description="Live Revo occupancy: your club, a state's top 5, or one club.",
 )
@@ -12053,7 +11160,7 @@ async def busy_cmd(
         await interaction.followup.send(result, ephemeral=ephemeral)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_clubs",
     description="Revo club directory: clubs by state, or one club's details + nearest gyms.",
 )
@@ -12163,7 +11270,7 @@ async def revo_clubs_cmd(
         await interaction.followup.send(result, ephemeral=ephemeral)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="help_revo_link",
     description="Public explainer for /revo_link — what it does and how it stores credentials.",
 )
@@ -12230,7 +11337,7 @@ async def help_revo_link_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_link",
     description="Link your Revo Fitness account. Password is encrypted at rest. Reply is private.",
 )
@@ -12349,7 +11456,7 @@ async def revo_link_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_unlink",
     description="Remove your linked Revo Fitness account from the bot.",
 )
@@ -12391,7 +11498,7 @@ _REVO_RAFFLE_GUARDED_MSG = (
 )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_streak",
     description="Show a Revo Fitness weekly check-in streak (yours, or another member's).",
 )
@@ -12465,7 +11572,7 @@ async def revo_streak_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_streak_compare",
     description="Compare Revo weekly streaks for everyone in this server who has linked their account.",
 )
@@ -12572,7 +11679,7 @@ async def revo_streak_compare_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_calendar",
     description="Show a Revo per-day check-in calendar for a given month.",
 )
@@ -12699,7 +11806,7 @@ async def revo_calendar_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_calendar_compare",
     description="Compare Revo check-in calendars for all linked members in this server.",
 )
@@ -12904,7 +12011,7 @@ def _raffle_optin_note(opted_in: bool | None) -> str | None:
     return None
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_tickets",
     description="Show a Revo Fitness ticket balance and recent earning history.",
 )
@@ -12975,7 +12082,7 @@ async def revo_tickets_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_raffle",
     description="Show your Revo ticket balance and the monthly + major draw countdowns.",
 )
@@ -13136,7 +12243,7 @@ async def revo_raffle_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_summary",
     description="A combined Revo dashboard: streak, this month's check-ins, tickets and next draw.",
 )
@@ -13412,7 +12519,7 @@ async def revo_summary_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="revo_card",
     description="Privately show YOUR Revo entry barcode (ephemeral, your own card only).",
 )
@@ -13525,7 +12632,7 @@ async def revo_card_cmd(interaction: discord.Interaction) -> None:
         )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="seeprofile",
     description="Roster of every linked member's Revo profile photo + first name.",
 )
@@ -14000,7 +13107,7 @@ def _bot_name(user_id: int, discord_fallback: str) -> str:
 # _resolve_nickname_target are still used for display + chat targeting.
 
 
-@bot.tree.command(
+@app_commands.command(
     name="nicks",
     description="List all bot-wide nicknames.",
 )
@@ -15928,36 +15035,15 @@ async def _start_strava_server() -> None:  # pragma: no cover - discord runtime
         LOG.exception("Failed to start integration web server")
 
 
-# The operator dashboard used to be started here. It now lives in the
-# supervisor (app/supervisor.py), which serves it whether or not this process
-# is running — that is the whole point of the split, since a dashboard you can
-# only reach once the bot is working cannot be where you go to fix the bot.
-#
-# The _webui_* handlers below are unchanged; they are exposed to the supervisor
-# through RPC_METHODS instead of being passed to build_app directly.
-
-#: Calls the supervisor may make into this process. Everything here needs a
-#: live gateway — anything computable from SQLite alone stays in the supervisor
-#: so the dashboard keeps working while the bot is down.
+# The dashboard has no gateway actions other than checking and reloading
+# this optional bridge. An old dashboard cannot request an HA backfill or
+# publish a chart via the control socket.
 RPC_METHODS: dict[str, object] = {}
 
 
 def _register_rpc_methods() -> None:
-    """Populate RPC_METHODS once every handler above has been defined."""
+    RPC_METHODS.clear()
     RPC_METHODS.update({
-        "strava_refresh_maps": _strava_refresh_maps,
-        "ha_backfill": _ha_backfill,
-        "integration_names": _repair_integration_names,
-        "resync": _webui_resync_guild,
-        "list_channels": _webui_list_channels,
-        "invite_user": _webui_invite_user,
-        "set_member_role": _webui_set_member_role,
-        "member_moderation": _webui_member_moderation,
-        "remove_timeout": _webui_remove_timeout,
-        "set_auto_untimeout": _webui_set_auto_untimeout,
-        "announce_blacklist": _webui_announce_blacklist,
-        "voice_snapshot": _webui_voice_snapshot,
-        "presence_track": _webui_presence_track,
         "reload_config": _rpc_reload_config,
         "status": _rpc_status,
     })
@@ -15966,17 +15052,8 @@ def _register_rpc_methods() -> None:
 def _rpc_reload_config() -> dict:
     """Re-read settings and rebind the hot ones without restarting."""
     _bind_config(config_mod.load(db, decrypt=_box.decryptor()))
-    # Rebinding the global is not enough for a @tasks.loop: discord.py captured
-    # the interval when the decorator ran at import, so a dashboard change to
-    # REVO_POLL_MINUTES would silently do nothing until the next restart while
-    # the UI reported success. change_interval reschedules the running loop.
-    if revo_attendance_poll.is_running():
-        try:
-            if revo_attendance_poll.minutes != REVO_POLL_MINUTES:
-                revo_attendance_poll.change_interval(minutes=REVO_POLL_MINUTES)
-                LOG.info("Revo poll interval now %d minutes", REVO_POLL_MINUTES)
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception("Failed to apply the new Revo poll interval")
+    if hevy_poll.is_running() and hevy_poll.minutes != HEVY_POLL_MINUTES:
+        hevy_poll.change_interval(minutes=HEVY_POLL_MINUTES)
     LOG.info("Configuration reloaded from the dashboard.")
     return {"ok": True}
 
@@ -15997,10 +15074,7 @@ def _rpc_status() -> dict:
 
 @bot.event
 async def setup_hook() -> None:  # pragma: no cover - discord runtime
-    """Start the auxiliary servers on the bot's event loop before connecting."""
-    if not INTEGRATIONS_ONLY:
-        bot.add_dynamic_items(StravaCardioLinkButton)
-    await _start_strava_server()
+    """Expose the supervisor control socket only."""
     if os.getenv(workerlink.ROLE_ENV) == "worker":
         sock = os.getenv(workerlink.SOCKET_ENV)
         if sock and workerlink.unix_sockets_supported():
@@ -16015,25 +15089,7 @@ async def setup_hook() -> None:  # pragma: no cover - discord runtime
                 )
 
 
-# Tear the auxiliary web servers down cleanly on shutdown by wrapping
-# Client.close (discord.py has no dedicated teardown hook).
-_strava_orig_close = bot.close
-
-# Every discord.ext.tasks loop started from on_ready. Client.close shuts down
-# Discord's gateway and HTTP session, but it does not own these module-level
-# loops, so they must be cancelled and awaited before the event loop closes.
-_BACKGROUND_LOOP_NAMES = (
-    "online_heartbeat",
-    "weekly_reminder",
-    "bodyweight_reminder",
-    "streak_saver_loop",
-    "daily_update",
-    "weekly_report",
-    "revo_attendance_poll",
-    "strava_recovery_poll",
-    "hevy_poll",
-    "ha_poll",
-)
+_BACKGROUND_LOOP_NAMES = ("hevy_poll",)
 
 
 async def _stop_background_loops() -> None:
@@ -16051,23 +15107,6 @@ async def _stop_background_loops() -> None:
         running.append(task)
     if running:
         await asyncio.gather(*running, return_exceptions=True)
-
-
-async def _close_with_strava() -> None:  # pragma: no cover - discord runtime
-    global _strava_runner, _rpc_runner
-    await _stop_background_loops()
-    for name, runner in (("Strava", _strava_runner), ("control socket", _rpc_runner)):
-        if runner is not None:
-            try:
-                await runner.cleanup()
-            except Exception:
-                LOG.warning("%s web server cleanup failed", name, exc_info=True)
-    _strava_runner = None
-    _rpc_runner = None
-    await _strava_orig_close()
-
-
-bot.close = _close_with_strava  # type: ignore[method-assign]
 
 
 # ===========================================================================
@@ -16624,39 +15663,6 @@ async def _webui_presence_track(
     return {"ok": True, "tracked": False, "changed": removed}
 
 
-@bot.event
-async def on_member_join(member: "discord.Member") -> None:  # pragma: no cover
-    if not ENABLE_MEMBER_MIRROR:
-        return
-    db.upsert_member(
-        member.guild.id, member.id, member.name, _member_display(member),
-        is_bot=member.bot, present=True,
-        joined_at=member.joined_at.isoformat() if member.joined_at else None,
-        avatar=_member_avatar(member),
-    )
-    db.set_member_roles(
-        member.guild.id, member.id,
-        [r.id for r in member.roles if not r.is_default()],
-    )
-    db.add_audit(
-        member.guild.id, "member", "join",
-        subject_id=member.id, subject_name=_member_display(member),
-        detail="joined the server",
-    )
-
-
-@bot.event
-async def on_member_remove(member: "discord.Member") -> None:  # pragma: no cover
-    if not ENABLE_MEMBER_MIRROR:
-        return
-    db.set_member_present(member.guild.id, member.id, False)
-    db.add_audit(
-        member.guild.id, "member", "leave",
-        subject_id=member.id, subject_name=_member_display(member),
-        detail="left the server",
-    )
-
-
 def _can_read_audit_log(guild: "discord.Guild") -> bool:
     """Whether we'll get an ``on_audit_log_entry_create`` for changes in this
     guild — i.e. the bot has the View Audit Log permission. When True, role and
@@ -16724,227 +15730,7 @@ async def _maybe_auto_untimeout(
     )
 
 
-@bot.event
-async def on_member_update(
-    before: "discord.Member", after: "discord.Member",
-) -> None:  # pragma: no cover - discord runtime
-    # Auto un-timeout runs independently of the dashboard mirror, so do it first
-    # and don't let the WEBUI gate below skip it.
-    try:
-        await _maybe_auto_untimeout(before, after)
-    except Exception:
-        LOG.exception("Auto un-timeout handler failed")
-    if not ENABLE_MEMBER_MIRROR:
-        return
-    gid = after.guild.id
-    name = _member_display(after)
-    # Prefer the audit-log event (it knows the actor); only audit here when we
-    # can't read the guild audit log. The mirror is always kept current.
-    audit_here = not _can_read_audit_log(after.guild)
-    before_roles = {r.id for r in before.roles if not r.is_default()}
-    after_roles = {r.id for r in after.roles if not r.is_default()}
-    if before_roles != after_roles:
-        db.set_member_roles(gid, after.id, list(after_roles))
-        if audit_here:
-            for rid in after_roles - before_roles:
-                role = after.guild.get_role(rid)
-                db.add_audit(
-                    gid, "role", "role_add",
-                    subject_id=after.id, subject_name=name,
-                    detail=f"gained role {role.name if role else rid}",
-                )
-            for rid in before_roles - after_roles:
-                role = before.guild.get_role(rid)
-                db.add_audit(
-                    gid, "role", "role_remove",
-                    subject_id=after.id, subject_name=name,
-                    detail=f"lost role {role.name if role else rid}",
-                )
-    # Server nickname change (username changes arrive via on_user_update).
-    if before.nick != after.nick:
-        db.upsert_member(
-            gid, after.id, after.name, name,
-            is_bot=after.bot, present=True,
-            joined_at=after.joined_at.isoformat() if after.joined_at else None,
-            avatar=_member_avatar(after),
-        )
-        if audit_here:
-            db.add_audit(
-                gid, "member", "nick_change",
-                subject_id=after.id, subject_name=name,
-                detail=f"nickname: {before.nick or '—'} → {after.nick or '—'}",
-            )
-
-
-@bot.event
-async def on_audit_log_entry_create(
-    entry: "discord.AuditLogEntry",
-) -> None:  # pragma: no cover - discord runtime
-    """Attribute role/nickname changes to the moderator who made them.
-
-    Discord's gateway member-update event doesn't say *who* changed a role, but
-    the guild audit log does. This event delivers each new audit-log entry in
-    real time (needs the bot's View Audit Log permission + the non-privileged
-    moderation intent, which is on by default), so we record the actor here.
-    """
-    if not ENABLE_MEMBER_MIRROR or entry.guild is None:
-        return
-    gid = entry.guild.id
-    actor = entry.user
-    actor_id = actor.id if actor else None
-    actor_name = (_member_display(actor) if actor else None)
-    target = entry.target
-    subject_id = getattr(target, "id", None)
-    subject_name = None
-    if subject_id is not None:
-        member = entry.guild.get_member(subject_id)
-        if member is not None:
-            subject_name = _member_display(member)
-        else:
-            row = db.get_member(gid, subject_id)
-            subject_name = row["display_name"] if row else str(subject_id)
-
-    action = entry.action
-    A = discord.AuditLogAction
-    if action is A.member_role_update:
-        added = getattr(entry.after, "roles", None) or []
-        removed = getattr(entry.before, "roles", None) or []
-        for role in added:
-            rname = getattr(role, "name", str(getattr(role, "id", role)))
-            db.add_audit(
-                gid, "role", "role_add",
-                actor_id=actor_id, actor_name=actor_name,
-                subject_id=subject_id, subject_name=subject_name,
-                detail=f"gained role {rname} (by {actor_name or 'unknown'})",
-            )
-        for role in removed:
-            rname = getattr(role, "name", str(getattr(role, "id", role)))
-            db.add_audit(
-                gid, "role", "role_remove",
-                actor_id=actor_id, actor_name=actor_name,
-                subject_id=subject_id, subject_name=subject_name,
-                detail=f"lost role {rname} (by {actor_name or 'unknown'})",
-            )
-    elif action is A.member_update:
-        # Nickname changes (only audit when the nick actually changed).
-        before_nick = getattr(entry.before, "nick", None)
-        after_nick = getattr(entry.after, "nick", None)
-        if before_nick != after_nick and (
-            hasattr(entry.before, "nick") or hasattr(entry.after, "nick")
-        ):
-            db.add_audit(
-                gid, "member", "nick_change",
-                actor_id=actor_id, actor_name=actor_name,
-                subject_id=subject_id, subject_name=subject_name,
-                detail=(
-                    f"nickname: {before_nick or '—'} → {after_nick or '—'}"
-                    f" (by {actor_name or 'unknown'})"
-                ),
-            )
-    elif action is A.kick:
-        if subject_id:
-            db.set_member_present(gid, subject_id, False)
-        db.add_audit(
-            gid, "member", "kick",
-            actor_id=actor_id, actor_name=actor_name,
-            subject_id=subject_id, subject_name=subject_name,
-            detail=f"kicked by {actor_name or 'unknown'}"
-            + (f" — {entry.reason}" if entry.reason else ""),
-        )
-    elif action is A.ban:
-        if subject_id:
-            db.set_member_present(gid, subject_id, False)
-        db.add_audit(
-            gid, "member", "ban",
-            actor_id=actor_id, actor_name=actor_name,
-            subject_id=subject_id, subject_name=subject_name,
-            detail=f"banned by {actor_name or 'unknown'}"
-            + (f" — {entry.reason}" if entry.reason else ""),
-        )
-    elif action is A.unban:
-        db.add_audit(
-            gid, "member", "unban",
-            actor_id=actor_id, actor_name=actor_name,
-            subject_id=subject_id, subject_name=subject_name,
-            detail=f"unbanned by {actor_name or 'unknown'}",
-        )
-
-
-@bot.event
-async def on_user_update(
-    before: "discord.User", after: "discord.User",
-) -> None:  # pragma: no cover - discord runtime
-    if not ENABLE_MEMBER_MIRROR or before.name == after.name:
-        return
-    # A username change is global; reflect it in every guild we share.
-    for guild in bot.guilds:
-        m = guild.get_member(after.id)
-        if m is None:
-            continue
-        db.upsert_member(
-            guild.id, m.id, after.name, _member_display(m),
-            is_bot=m.bot, present=True,
-            joined_at=m.joined_at.isoformat() if m.joined_at else None,
-            avatar=_member_avatar(m),
-        )
-        db.add_audit(
-            guild.id, "member", "username_change",
-            subject_id=after.id, subject_name=_member_display(m),
-            detail=f"username: {before.name} → {after.name}",
-        )
-
-
-@bot.event
-async def on_guild_role_create(role: "discord.Role") -> None:  # pragma: no cover
-    if not ENABLE_MEMBER_MIRROR or role.is_default():
-        return
-    db.upsert_role(
-        role.guild.id, role.id, role.name, role.colour.value,
-        role.position, role.managed,
-    )
-    db.add_audit(
-        role.guild.id, "role", "role_create",
-        subject_name=role.name, detail=f"role created: {role.name}",
-    )
-
-
-@bot.event
-async def on_guild_role_delete(role: "discord.Role") -> None:  # pragma: no cover
-    if not ENABLE_MEMBER_MIRROR or role.is_default():
-        return
-    db.delete_role(role.guild.id, role.id)
-    db.add_audit(
-        role.guild.id, "role", "role_delete",
-        subject_name=role.name, detail=f"role deleted: {role.name}",
-    )
-
-
-@bot.event
-async def on_guild_role_update(
-    before: "discord.Role", after: "discord.Role",
-) -> None:  # pragma: no cover - discord runtime
-    if not ENABLE_MEMBER_MIRROR or after.is_default():
-        return
-    db.upsert_role(
-        after.guild.id, after.id, after.name, after.colour.value,
-        after.position, after.managed,
-    )
-    if before.name != after.name:
-        db.add_audit(
-            after.guild.id, "role", "role_rename",
-            subject_name=after.name,
-            detail=f"role renamed: {before.name} → {after.name}",
-        )
-
-
-@bot.event
-async def on_guild_join(guild: "discord.Guild") -> None:  # pragma: no cover
-    if not ENABLE_MEMBER_MIRROR:
-        return
-    _sync_guild_snapshot(guild)
-
-
-@bot.tree.command(
+@app_commands.command(
     name="strava_link",
     description="Link your Strava account so your new workouts post to the feed.",
 )
@@ -16984,7 +15770,7 @@ async def strava_link_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_unlink",
     description="Unlink your Strava account and revoke the bot's access.",
 )
@@ -17014,7 +15800,7 @@ async def strava_unlink_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_status",
     description="Show whether your Strava account is linked.",
 )
@@ -17270,12 +16056,9 @@ async def apple_health_help_cmd(interaction: discord.Interaction) -> None:
 # Hevy slash commands + poll loop
 # ---------------------------------------------------------------------------
 
-# One /hevy group rather than six hevy_* roots: the command tree sits at
-# Discord's 100-root cap (tests/test_bot_helpers.py asserts it), so grouping
-# frees five slots and makes room for subcommands. Mirrors cardio_group.
 hevy_group = app_commands.Group(
     name="hevy",
-    description="Hevy workout imports, bodyweight sync, and admin settings.",
+    description="Hevy workout imports, routines and workout feed settings.",
 )
 
 
@@ -17301,8 +16084,7 @@ async def hevy_link_cmd(
     gid = _ctx_guild_id(interaction)
     if not gid:
         await interaction.response.send_message(
-            "I couldn't tell which server to link this to — DM me from a server "
-            "we share, or set your default with `/server`.",
+            "I couldn't confirm a shared server. Run `/hevy link` in your server.",
             ephemeral=True,
         )
         return
@@ -17387,11 +16169,6 @@ async def hevy_status_cmd(interaction: discord.Interaction) -> None:
             f"\nHevy account: **{_safe_label(who)}**"
             + (f" — [profile](<{url}>)" if url else "")
         ) + feed
-    if _hevy_push_enabled():
-        feed += (
-            "\nNew weigh-ins are mirrored to your Hevy body measurements "
-            "(weight, plus body fat and lean mass when your scale reports them)."
-        )
     last = row["last_synced_at"] or "not yet"
     await interaction.response.send_message(
         f"✅ Hevy linked. Last sync: {last}.{feed}",
@@ -17429,28 +16206,15 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
             "Couldn't reach Hevy just now — try again shortly.",
         )
         return
-    # The bodyweight reconcile runs even when there are no new workouts, so it
-    # has to be reported on both paths.
-    scales = []
-    if result.get("weigh_ins_pushed"):
-        scales.append(f"{result['weigh_ins_pushed']} weigh-in"
-                      f"{'s' if result['weigh_ins_pushed'] != 1 else ''} sent to Hevy")
-    if result.get("weigh_ins_imported"):
-        scales.append(f"{result['weigh_ins_imported']} imported from Hevy")
-    if result.get("weigh_ins_metrics"):
-        scales.append(f"{result['weigh_ins_metrics']} body-composition "
-                      f"reading{'s' if result['weigh_ins_metrics'] != 1 else ''} "
-                      "filled in from Hevy")
-    if result.get("edited"):
-        scales.append(f"{result['edited']} edit"
-                      f"{'s' if result['edited'] != 1 else ''} applied")
-    if result.get("retracted"):
-        scales.append(f"{result['retracted']} deletion"
-                      f"{'s' if result['retracted'] != 1 else ''} applied")
-    weigh = f"\n🔁 Also: {', '.join(scales)}." if scales else ""
+    corrections = [
+        f"{result[key]} {label}{'s' if result[key] != 1 else ''}"
+        for key, label in (("edited", "edit"), ("retracted", "deletion"))
+        if result.get(key)
+    ]
+    changes = f"\n🔁 Applied {', '.join(corrections)}." if corrections else ""
     if result["new"] == 0:
         await interaction.followup.send(
-            f"✅ Already up to date — no new workouts to import.{weigh}",
+            f"✅ Already up to date — no new workouts to import.{changes}",
         )
         return
     feed = (
@@ -17461,7 +16225,7 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
     await interaction.followup.send(
         f"✅ Imported **{result['new']}** workout"
         f"{'s' if result['new'] != 1 else ''} — {result['lifts']} lifts, "
-        f"{result['volume_kg']:,} kg volume{prs}.{feed}{weigh}",
+        f"{result['volume_kg']:,} kg volume{prs}.{feed}{changes}",
     )
 
 
@@ -17507,15 +16271,14 @@ async def hevy_help_cmd(interaction: discord.Interaction) -> None:
             "Hevy has no instant push, so I **check for new workouts about every "
             f"{HEVY_POLL_MINUTES} min** — expect up to that long after you finish "
             "before it appears. Each workout imports once; the **first** sync "
-            "after linking pulls your history **silently** (no feed spam)."
+            "after linking posts one summary if a feed is configured."
         ),
         inline=False,
     )
     embed.add_field(
         name="What you get",
         value=(
-            "• Every weighted working set becomes a **lift** (feeds PRs, "
-            "leaderboards and your stats)\n"
+            "• Each weighted working set counts toward your Hevy PRs\n"
             "• A per-workout summary: exercises, sets, reps, volume, duration, "
             "a per-exercise breakdown and your top set\n"
             "• Muscle-group split, RPE, dropsets and sets to failure, plus "
@@ -17523,29 +16286,18 @@ async def hevy_help_cmd(interaction: discord.Interaction) -> None:
         ),
         inline=False,
     )
-    if _hevy_push_enabled():
-        embed.add_field(
-            name="Bodyweight sync",
-            value=(
-                "Weigh-ins travel **to** Hevy as well: log one here (or let a "
-                "linked smart scale do it) and I write it to your Hevy body "
-                "measurements — weight, plus body fat and lean mass when your "
-                "scale reports them. Measurements you typed into Hevy yourself "
-                "(waist, chest, arms, ...) are never overwritten."
-            ),
-            inline=False,
-        )
     embed.add_field(
         name="Commands",
         value=(
             "`/hevy link` — link your account\n"
             "`/hevy routines` — which routines you actually run\n"
+            "`/hevy routine` — view a routine's exercises and targets\n"
             "`/hevy recent` — show your most recent workout\n"
             "`/hevy sync` — re-sync your last 50 workouts\n"
             "`/hevy status` — check link + last sync time\n"
             "`/hevy unlink` — remove your key and stop syncing\n"
             "`/hevy help` — this message\n"
-            "Admins: `/hevy feed` · `/hevy interval` · `/hevy mirror`"
+            "Admins: `/hevy feed` · `/hevy interval`"
         ),
         inline=False,
     )
@@ -17607,314 +16359,6 @@ async def _hevy_templates(api_key: str) -> dict[str, dict]:
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Hevy: failed to refresh the equipment map")
     return _HEVY_TEMPLATES
-
-
-#: How much history the one-time bodyweight reconcile walks, per side. Bounded
-#: because Hevy pages body measurements ten at a time: a member who has weighed
-#: in daily for years would otherwise cost hundreds of round trips the first
-#: time they are polled. Recent history is the part anyone looks at.
-_HEVY_RECONCILE_LIMIT = 200
-
-#: How far back the reconcile will import a Hevy measurement. Beyond this a
-#: lone old entry lands in a stretch the bot has no other data for, where it
-#: contributes nothing but drags the chart's window back months and skews the
-#: headline trend across a gap that is pure interpolation. Pushing *out* to Hevy
-#: is not limited this way -- filling Hevy's history costs the member nothing.
-_HEVY_RECONCILE_MAX_AGE_DAYS = 180
-
-#: How stale the reconcile marker has to be before an ordinary poll runs the
-#: merge again. The reconcile used to be a once-per-account event, which meant a
-#: weigh-in the member recorded *in Hevy* after their first sync — from a scale
-#: that writes there, or the Hevy app itself — never reached the bot at all,
-#: while the push direction kept mirroring continuously. Re-running is safe by
-#: construction (a day both sides know is left alone), so this is a schedule
-#: rather than a flag. Six hours: weigh-ins are daily at most, and the whole
-#: merge costs one GET when nothing has changed.
-_HEVY_RECONCILE_TTL = timedelta(hours=6)
-
-#: Accounts with a reconcile in flight in this process. The DB claim below is
-#: the real guard, but a forced /hevy sync deliberately bypasses that claim, and
-#: two forced runs at once would still race.
-_HEVY_RECONCILE_INFLIGHT: set[int] = set()
-
-
-def _hevy_local_day(when: datetime) -> str:
-    """The ``YYYY-MM-DD`` Hevy should file a moment under (local, not UTC)."""
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return when.astimezone(DISPLAY_TZ).date().isoformat()
-
-
-def _hevy_day_start(date_str: str) -> datetime | None:
-    """A date-only Hevy entry as a local **midday** timestamp.
-
-    Midday, matching how the rest of the bot materialises a date with no time
-    (see ``_backdate_label``): midnight would sort before every same-day scale
-    reading and can collide exactly with one, and it is the value most likely to
-    flip across a timezone boundary.
-    """
-    try:
-        day = date.fromisoformat(date_str)
-    except (TypeError, ValueError):
-        return None
-    return datetime.combine(day, dtime(12, 0), DISPLAY_TZ)
-
-
-async def _hevy_reconcile_measurements(row, *, force: bool = False) -> dict:
-    """Merge the bot's bodyweight history with Hevy's, on a rolling schedule.
-
-    Runs when ``measurements_synced_at`` is NULL — which every account already
-    linked before this existed is, so they are caught up on their next poll
-    rather than the feature only ever reaching new links — and again whenever
-    that marker is older than :data:`_HEVY_RECONCILE_TTL`. It used to run
-    exactly once per account, ever, which quietly made the import direction a
-    one-shot: anything the member weighed in Hevy after their first sync stayed
-    there forever while the push direction kept mirroring.
-
-    Three passes, each filling only what the others are missing:
-
-    * days the bot has a weigh-in for and Hevy does not are **pushed**;
-    * days Hevy has a measurement for and the bot does not are **imported** as
-      weigh-ins (with body fat / lean mass alongside, when Hevy has them);
-    * days *both* sides have keep the bot's own weigh-in untouched, but any body
-      composition Hevy holds for that day and the bot doesn't is filled in
-      beside it. Hevy records fat and lean mass on some entries and not others,
-      so this is the only way an entry that arrived weight-first ever gains it.
-
-    The weigh-in on a day present on both sides is never rewritten — that is
-    what stops the reconcile from echoing (re-importing a weight this bot pushed
-    a moment ago) and what makes an immediate re-run a no-op: anything imported
-    the first time is now one of the bot's own days. There is deliberately no
-    ledger table; the two histories *are* the ledger. ``add_body_metrics`` is
-    idempotent on its own unique key, so the third pass re-runs harmlessly too.
-
-    Returns ``{"pushed": int, "imported": int, "metrics": int}``.
-    """
-    result = {"pushed": 0, "imported": 0, "metrics": 0}
-    user_id = int(row["user_id"])
-    guild_id = int(row["guild_id"])
-    if not _hevy_push_enabled():
-        return result
-    if user_id in _HEVY_RECONCILE_INFLIGHT:
-        return result
-    # Claim before doing any work. The reconcile writes through set_bodyweight,
-    # which appends with no unique constraint, so a concurrent second run would
-    # import the same day twice and nothing downstream would notice.
-    if force:
-        synced = (
-            row["measurements_synced_at"]
-            if "measurements_synced_at" in row.keys() else None
-        )
-        if synced is None and not db.hevy_claim_measurement_sync(user_id):
-            return result  # another run got there first
-    elif not db.hevy_claim_measurement_sync(
-        user_id,
-        stale_before=datetime.now(timezone.utc) - _HEVY_RECONCILE_TTL,
-    ):
-        return result  # ran recently, or claimed by a concurrent run
-
-    _HEVY_RECONCILE_INFLIGHT.add(user_id)
-    try:
-        return await _hevy_reconcile_locked(row, user_id, guild_id, result)
-    finally:
-        _HEVY_RECONCILE_INFLIGHT.discard(user_id)
-
-
-async def _hevy_reconcile_locked(
-    row, user_id: int, guild_id: int, result: dict,
-) -> dict:
-    """The reconcile body, with the claim already held. See the caller."""
-    try:
-        api_key = hevy_client.decrypt_key(row["api_key_enc"])
-    except hevy_client.HevyError:
-        db.hevy_release_measurement_sync(user_id)
-        return result
-
-    def _fetch() -> list[dict]:
-        return hevy_client.fetch_body_measurements(
-            api_key, limit=_HEVY_RECONCILE_LIMIT,
-        )
-
-    try:
-        remote = await bot.loop.run_in_executor(None, _fetch)
-    except hevy_client.HevyAuthError:
-        LOG.warning("Hevy: key rejected during the measurement reconcile for %s", user_id)
-        db.hevy_release_measurement_sync(user_id)
-        return result
-    except hevy_client.HevyError as exc:
-        LOG.info("Hevy: measurement reconcile fetch failed for %s: %s", user_id, exc)
-        db.hevy_release_measurement_sync(user_id)  # so the next poll retries
-        return result
-
-    remote_by_day: dict[str, dict] = {}
-    for entry in remote:
-        day = str((entry or {}).get("date") or "").strip()
-        if day:
-            remote_by_day.setdefault(day, entry)  # newest-first: first wins
-
-    local_rows = db.bodyweight_history(
-        guild_id, user_id, limit=_HEVY_RECONCILE_LIMIT,
-    )
-    local_by_day: dict[str, float] = {}
-    # The exact timestamp of the row behind each day, because add_body_metrics
-    # only writes alongside a bodyweights row at the identical instant — a day
-    # string is not enough to find it again.
-    local_at_by_day: dict[str, datetime] = {}
-    for bw_row in local_rows:
-        when = _parse_hevy_time(bw_row["recorded_at"])
-        if when is None:
-            continue
-        # Oldest-first, so the last write per day wins — the same "later one
-        # wins" rule a same-day re-push follows.
-        day = _hevy_local_day(when)
-        local_by_day[day] = float(bw_row["weight_kg"])
-        local_at_by_day[day] = when
-
-    # --- bot → Hevy: days Hevy has never heard of --------------------------
-    for day in sorted(set(local_by_day) - set(remote_by_day)):
-        fields = hevy_client.measurement_fields(local_by_day[day])
-        if not fields:
-            continue
-
-        def _push(day: str = day, fields: dict = fields) -> str:
-            return hevy_client.push_body_measurement(api_key, day, fields)
-
-        try:
-            await bot.loop.run_in_executor(None, _push)
-        except hevy_client.HevyAuthError:
-            LOG.warning("Hevy: key rejected mid-reconcile for %s", user_id)
-            return result
-        except hevy_client.HevyError as exc:
-            LOG.info("Hevy: reconcile push failed for %s on %s: %s", user_id, day, exc)
-            continue
-        result["pushed"] += 1
-
-    # --- Hevy → bot: days the bot has never heard of -----------------------
-    floor = (
-        datetime.now(timezone.utc) - timedelta(days=_HEVY_RECONCILE_MAX_AGE_DAYS)
-    ).astimezone(DISPLAY_TZ).date().isoformat()
-    for day in sorted(set(remote_by_day) - set(local_by_day)):
-        if day < floor:
-            # Older than the bot's own horizon. Importing it would plant a lone
-            # point in a stretch with no other data, where the trend line either
-            # side of it is pure interpolation across the gap.
-            LOG.debug(
-                "Hevy: skipping %s for %s — older than the import horizon",
-                day, user_id,
-            )
-            continue
-        entry = remote_by_day[day]
-        weight = hevy_client.measurement_weight(entry)
-        if weight is None or not _ha_valid_weight(weight):
-            continue  # a circumference-only entry describes no weigh-in
-        when = _hevy_day_start(day)
-        if when is None:
-            continue
-        if db.bodyweight_exists_at(user_id, when):
-            # Checked here rather than trusting the day-set computed further up:
-            # that view was read before this loop began writing, and nothing in
-            # bodyweights would reject a second identical row.
-            continue
-        try:
-            db.set_bodyweight(guild_id, user_id, weight, recorded_at=when)
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception("Hevy: failed to import a measurement for %s", user_id)
-            continue
-        metrics = hevy_client.metrics_from_measurement(entry)
-        if metrics:
-            try:
-                # Same datetime object as the weigh-in: add_body_metrics only
-                # writes alongside a bodyweights row at the identical timestamp.
-                db.add_body_metrics(
-                    guild_id, user_id, metrics, recorded_at=when, source="hevy",
-                )
-            except Exception:  # pragma: no cover - defensive
-                LOG.exception("Hevy: failed to store imported metrics for %s", user_id)
-        result["imported"] += 1
-
-    # --- Hevy → bot: composition for a day the bot already weighed ---------
-    # The weigh-in stays exactly as the bot recorded it; only the metrics it has
-    # no row for are filled in. Hevy carries fat/lean on some entries and not
-    # others (and a member can add them days later), so without this pass an
-    # entry the bot saw weight-first could never gain its body composition.
-    for day in sorted(set(remote_by_day) & set(local_by_day)):
-        metrics = hevy_client.metrics_from_measurement(remote_by_day[day])
-        when = local_at_by_day.get(day)
-        if not metrics or when is None:
-            continue
-        try:
-            # Idempotent on its own unique key, so this costs nothing on the
-            # runs where the metrics are already there — which is most of them.
-            result["metrics"] += db.add_body_metrics(
-                guild_id, user_id, metrics, recorded_at=when, source="hevy",
-            )
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception(
-                "Hevy: failed to backfill metrics for %s on %s", user_id, day,
-            )
-
-    db.hevy_mark_measurements_synced(user_id)  # refresh the timestamp
-    if result["pushed"] or result["imported"] or result["metrics"]:
-        LOG.info(
-            "Hevy: bodyweight reconcile for %s — %d pushed, %d imported, "
-            "%d metrics filled",
-            user_id, result["pushed"], result["imported"], result["metrics"],
-        )
-    return result
-
-
-#: One app_meta key per release note. Bump the key when there is a new note to
-#: post; an unchanged key means the note (or silence) already happened.
-_RELEASE_NOTE_KEY = "release_note_2026_08_20"
-
-
-async def _announce_release_notes() -> None:
-    """Post a short what's-new to the feed channel, once per release key.
-
-    Claimed through app_meta before anything is sent, so a crash loop or a
-    double on_ready can never post it twice. Dropped (with the claim kept)
-    when no feed channel is configured — a stale announcement surfacing the
-    day a channel is finally set would be worse than silence."""
-    try:
-        if not db.app_meta_claim(_RELEASE_NOTE_KEY):
-            return
-    except Exception:  # pragma: no cover - defensive
-        LOG.exception("Could not claim the release note marker")
-        return
-    channel = (
-        bot.get_channel(HEVY_FEED_CHANNEL_ID) if HEVY_FEED_CHANNEL_ID else None
-    )
-    if channel is None:
-        LOG.info("Release note %s dropped — no feed channel", _RELEASE_NOTE_KEY)
-        return
-    embed = discord.Embed(
-        title="📣 Bot update — the Hevy integration grew up",
-        colour=HEVY_COLOUR,
-        description=(
-            "**TL;DR**\n"
-            "• **Edits & deletions in Hevy now sync back** — fix a typo in "
-            "the app and the bot's lifts follow, with a correction posted if "
-            "a PR moves.\n"
-            "• Commands moved: `/hevy_link` → **`/hevy link`** (same for "
-            "status/sync/recent/help). New: **`/hevy routines`** — which "
-            "programmes you actually run, and **`/hevy routine <name>`** "
-            "to see one in full.\n"
-            "• **Weigh-ins mirror to Hevy** body measurements both ways, "
-            "once per account, history included.\n"
-            "• Feed embeds got richer: muscle split, supersets 🔗, RPE, "
-            "cardio distance/time — and calisthenics workouts post now too.\n"
-            "• Smart-scale bounce is debounced (no more seven weigh-ins "
-            "before breakfast).\n"
-            "• Admins: `/hevy feed` · `/hevy interval` · `/hevy mirror`, and "
-            "a dashboard **machine map** for where Hevy exercises get filed."
-        ),
-    )
-    embed.set_footer(text="Full details: docs/HEVY.md")
-    try:
-        await channel.send(embed=embed)
-        LOG.info("Release note %s posted", _RELEASE_NOTE_KEY)
-    except discord.HTTPException:  # pragma: no cover - best effort
-        LOG.info("Release note %s failed to send", _RELEASE_NOTE_KEY)
 
 
 async def _hevy_announce_recanon() -> None:
@@ -18026,65 +16470,6 @@ async def _hevy_workout_total(api_key: str) -> int | None:
         return await bot.loop.run_in_executor(None, _fetch)
     except Exception:  # pragma: no cover - a garnish must never break the post
         return None
-
-
-def _hevy_push_enabled() -> bool:
-    """True when weigh-ins should be mirrored into linked Hevy accounts."""
-    return bool(HEVY_PUSH_BODYWEIGHT) and _hevy_enabled()
-
-
-async def _hevy_push_bodyweight(
-    user_id: int, weight_kg: float, measured_at: datetime | None = None,
-    metrics: dict | None = None,
-) -> str | None:
-    """Mirror one weigh-in into the member's Hevy body measurements.
-
-    Returns ``"created"``/``"updated"``/``"unchanged"``, or None when nothing was
-    attempted (feature off, member not linked, nothing worth sending).
-
-    Called after the weigh-in is already in the database, never before: Hevy is a
-    mirror of the bot's record, so a Hevy outage must not be able to lose a
-    weigh-in. Every failure is logged and swallowed for the same reason — the
-    member's ``bw 82`` has already succeeded by the time this runs, and telling
-    them it failed would be describing the mirror, not the log.
-
-    Hevy keys body measurements by **calendar date**, so two weigh-ins on the
-    same day collapse into one entry: the later one wins, which matches what a
-    scale-owner sees in the Hevy app anyway. That date is taken in
-    ``DISPLAY_TZ``, not UTC — every other calendar day in this bot is local, and
-    a UTC date would file an ordinary Adelaide morning weigh-in under the
-    previous day and let two different local days collide on one Hevy entry.
-    """
-    if not _hevy_push_enabled():
-        return None
-    row = db.hevy_get(user_id)
-    if row is None:
-        return None
-    fields = hevy_client.measurement_fields(weight_kg, metrics)
-    if not fields:
-        return None
-    date_str = _hevy_local_day(measured_at or datetime.now(timezone.utc))
-
-    def _push() -> str:
-        api_key = hevy_client.decrypt_key(row["api_key_enc"])
-        return hevy_client.push_body_measurement(api_key, date_str, fields)
-
-    try:
-        outcome = await bot.loop.run_in_executor(None, _push)
-    except hevy_client.HevyAuthError:
-        LOG.warning(
-            "Hevy: key rejected while mirroring a weigh-in for %s (revoked?)",
-            user_id,
-        )
-        return None
-    except hevy_client.HevyError as exc:
-        LOG.info("Hevy: could not mirror weigh-in for %s: %s", user_id, exc)
-        return None
-    LOG.info(
-        "Hevy: %s body measurement for %s on %s (%s)",
-        outcome, user_id, date_str, ", ".join(sorted(fields)),
-    )
-    return outcome
 
 
 def _hevy_duration_str(seconds: int | None) -> str | None:
@@ -18227,16 +16612,21 @@ def _hevy_exercise_line(
     return f"**{_safe_label(ex.get('title') or 'Exercise')}** · " + " · ".join(bits)
 
 
-def _collapse_prs(
-    prs: list[tuple[Lift, float | None]],
+def _hevy_prs(
+    user_id: int, lifts: list[Lift],
 ) -> dict[str, tuple[float, float | None]]:
-    """Collapse ``_new_prs_for_lifts`` output to the best new PR per equipment:
-    ``{equipment: (weight_kg, previous_best_or_None)}``."""
+    """Use only Hevy history for records shown outside the private dashboard."""
+    previous = db.bests_for_equipment(
+        user_id, {lift.equipment for lift in lifts}, hevy_only=True,
+    )
     best: dict[str, tuple[float, float | None]] = {}
-    for lift, prev in prs:
-        cur = best.get(lift.equipment)
-        if cur is None or lift.weight_kg > cur[0]:
-            best[lift.equipment] = (lift.weight_kg, prev)
+    for lift in lifts:
+        equipment = lift.equipment
+        prev = previous.get(equipment)
+        if lift.weight_kg > (prev or 0) and (
+            equipment not in best or lift.weight_kg > best[equipment][0]
+        ):
+            best[equipment] = (lift.weight_kg, prev)
     return best
 
 
@@ -18494,7 +16884,7 @@ def _hevy_import_workout(
     lifts = hevy_client.workout_to_lifts(
         workout, templates, db.hevy_equipment_overrides(),
     )
-    prs = _collapse_prs(_new_prs_for_lifts(guild_id, user_id, lifts)) if lifts else {}
+    prs = _hevy_prs(user_id, lifts)
     when = _parse_hevy_time(workout.get("start_time"))
     linked = 0
     if lifts:
@@ -18636,13 +17026,13 @@ async def _hevy_apply_event(
 
     if event["kind"] == "deleted":
         before_equips = db.hevy_lift_provenance(user_id, wid)[1]
-        before = db.bests_for_equipment(user_id, before_equips)
+        before = db.bests_for_equipment(user_id, before_equips, hevy_only=True)
         deleted, equips, _guild = db.hevy_retract_workout(
             user_id, wid, at=datetime.now(timezone.utc),
         )
         if not deleted:
             return "unchanged", None
-        after = db.bests_for_equipment(user_id, equips)
+        after = db.bests_for_equipment(user_id, equips, hevy_only=True)
         lines = _hevy_best_change_lines(before, after)
         return "retracted", _hevy_change_embed(
             username, title, "deleted", deleted, 0, lines,
@@ -18677,7 +17067,7 @@ async def _hevy_apply_event(
     )
     when = _parse_hevy_time(workout.get("start_time"))
     new_equips = {lift.equipment for lift in lifts}
-    before = db.bests_for_equipment(user_id, old_equips | new_equips)
+    before = db.bests_for_equipment(user_id, old_equips | new_equips, hevy_only=True)
     deleted, inserted = db.hevy_replace_lifts(
         user_id, wid, guild_id, username, lifts, when,
         hevy_updated_at=new_stamp,
@@ -18689,7 +17079,7 @@ async def _hevy_apply_event(
         )
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: failed to re-stamp shape for %s", wid)
-    after = db.bests_for_equipment(user_id, old_equips | new_equips)
+    after = db.bests_for_equipment(user_id, old_equips | new_equips, hevy_only=True)
     lines = _hevy_best_change_lines(before, after)
     if not lines and deleted == inserted:
         # A title/notes edit, or set tweaks that moved no best: the data is
@@ -18850,9 +17240,7 @@ async def _hevy_deep_backfill(
                         f"**{username}**'s complete Hevy history is in — "
                         f"**{total}** older workout"
                         f"{'s' if total != 1 else ''} beyond the original "
-                        "backfill. Graphs, PRs and leaderboards now see all "
-                        "of it, so an all-time best may have moved without "
-                        "anyone lifting anything today."
+                        "backfill. Hevy records now include these workouts."
                     ),
                 )
                 embed.set_footer(text="via Hevy · one-time history import")
@@ -18948,8 +17336,6 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     (e.g. the manual ``/hevy sync`` command)."""
     result = {
         "new": 0, "lifts": 0, "volume_kg": 0, "prs": 0, "backfill": False,
-        "weigh_ins_pushed": 0, "weigh_ins_imported": 0,
-        "weigh_ins_metrics": 0,
         "edited": 0, "retracted": 0, "deep_imported": 0,
     }
     user_id = int(row["user_id"])
@@ -19117,18 +17503,6 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: deep backfill failed for %s", user_id)
 
-    # One-time bodyweight merge with Hevy's body measurements. Gated on its own
-    # marker rather than on `backfill`, so accounts linked before this existed
-    # get it on their next ordinary poll instead of never.
-    try:
-        merged = await _hevy_reconcile_measurements(row, force=force_backfill)
-    except Exception:  # pragma: no cover - defensive
-        LOG.exception("Hevy: bodyweight reconcile failed for %s", user_id)
-        merged = {"pushed": 0, "imported": 0, "metrics": 0}
-    result["weigh_ins_pushed"] = merged["pushed"]
-    result["weigh_ins_imported"] = merged["imported"]
-    result["weigh_ins_metrics"] = merged["metrics"]
-
     db.hevy_mark_synced(user_id)
     if backfill:
         db.hevy_mark_backfilled(user_id)
@@ -19269,10 +17643,7 @@ async def hevy_recent_cmd(
 # These write real settings through the same validated path the dashboard uses
 # (SettingsService -> app_settings + history + config_rev), then rebind the
 # worker's own globals so the change applies without a restart. The dashboard's
-# "pending restart" staging lives in the supervisor process and has no reverse
-# RPC channel, but none of these three keys needs it: the feed channel and the
-# mirror flag are read at call time, and the poll interval is fixed up with
-# change_interval() exactly as _rpc_reload_config already does for Revo.
+# two settings take effect immediately, including the running poll interval.
 
 def _hevy_settings_service():
     """A worker-side SettingsService. Constructed per call — it is stateless
@@ -19372,7 +17743,7 @@ async def hevy_interval_cmd(
         return
     # Rebinding the global is not enough: @tasks.loop captured the interval at
     # import, so reschedule the live loop — same fix _rpc_reload_config applies
-    # to the Revo poll.
+    # to the Hevy poll.
     if result.get("ok") and result.get("effective") is not False:
         try:
             if hevy_poll.is_running() and hevy_poll.minutes != HEVY_POLL_MINUTES:
@@ -19382,30 +17753,6 @@ async def hevy_interval_cmd(
     await interaction.followup.send(
         _hevy_admin_reply(result, f"Hevy now polls every {minutes} min."),
         ephemeral=True,
-    )
-
-
-@hevy_group.command(
-    name="mirror",
-    description="(Admin) Turn the weigh-in mirror to Hevy body measurements on or off.",
-)
-@app_commands.describe(enabled="Mirror new weigh-ins into linked Hevy accounts?")
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-@app_commands.allowed_installs(guilds=True, users=True)
-async def hevy_mirror_cmd(
-    interaction: discord.Interaction, enabled: bool,
-) -> None:
-    result = await _hevy_admin_save(
-        interaction, "HEVY_PUSH_BODYWEIGHT", "1" if enabled else "0",
-    )
-    if result is None:
-        return
-    applied = (
-        "Weigh-ins are mirrored to linked Hevy accounts again." if enabled
-        else "Weigh-in mirroring to Hevy is off."
-    )
-    await interaction.followup.send(
-        _hevy_admin_reply(result, applied), ephemeral=True,
     )
 
 
@@ -19834,10 +18181,7 @@ async def _ha_send_announcement(
 
 
 #: Readings this close (either side) to an already-stored weigh-in are the
-#: same session's scale bounce, not new data. Real data: seven imports in one
-#: morning, 03:19-05:29, jittering 105.9-106.7 kg — each announced, each
-#: re-deriving the protein link, each pushed to Hevy. The equal-weight replay
-#: guard can't catch these because the jitter is precisely what varies.
+#: same session's scale bounce. A strict equality check would miss jitter.
 _HA_DEBOUNCE_SECONDS = 30 * 60
 
 
@@ -20239,18 +18583,6 @@ async def _ha_sync_account_locked(row, states: list[dict], *, backfill_days: int
     result["metrics"] = sum(r["metrics_written"] for r in imported)
     result["latest_kg"] = newest["weight_kg"]
     result["protein_grams"] = newest["protein_grams"]
-
-    # Mirror the scale's numbers into Hevy, body composition included — the
-    # richest weigh-in the bot ever sees, so it is the one most worth having in
-    # both apps. A first-time history import pushes only its newest reading:
-    # Hevy keys measurements by date, so replaying months of history would be one
-    # write per day and would fill a member's Hevy account the moment they link
-    # a scale. That mirrors the "first sync is quiet" rule the feed already uses.
-    for entry in ([newest] if is_first_import else imported):
-        await _hevy_push_bodyweight(
-            user_id, entry["weight_kg"], entry["measured_at"],
-            (entry.get("reading") or {}).get("metrics"),
-        )
 
     channel = await _ha_alert_channel()
     if channel is None:
@@ -20736,7 +19068,7 @@ async def _ha_states_or_error(
         return None
 
 
-@bot.tree.command(
+@app_commands.command(
     name="setup_ha",
     description="Connect your own Home Assistant so your weigh-ins sync automatically.",
 )
@@ -20760,8 +19092,7 @@ async def setup_ha_cmd(
     gid = _ctx_guild_id(interaction)
     if not gid:
         await interaction.response.send_message(
-            "I couldn't tell which server to link this to — DM me from a server "
-            "we share, or set your default with `/server`.",
+            "I couldn't confirm a shared server. Run `/hevy link` in your server.",
             ephemeral=True,
         )
         return
@@ -20867,7 +19198,7 @@ async def setup_ha_cmd(
     await interaction.followup.send("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_link",
     description="Link your Home Assistant body sensors so weigh-ins sync automatically.",
 )
@@ -20903,8 +19234,7 @@ async def ha_link_cmd(
     gid = _ctx_guild_id(interaction)
     if not gid:
         await interaction.response.send_message(
-            "I couldn't tell which server to link this to — DM me from a server "
-            "we share, or set your default with `/server`.",
+            "I couldn't confirm a shared server. Run `/hevy link` in your server.",
             ephemeral=True,
         )
         return
@@ -20998,7 +19328,7 @@ async def ha_link_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_entities",
     description="List the body-composition sensors the bot can see on Home Assistant.",
 )
@@ -21115,7 +19445,7 @@ async def ha_entities_cmd(interaction: discord.Interaction) -> None:
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_unlink",
     description="Stop syncing weigh-ins from Home Assistant.",
 )
@@ -21149,7 +19479,7 @@ async def ha_unlink_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_status",
     description="Show your Home Assistant link and the last weigh-in that synced.",
 )
@@ -21205,7 +19535,7 @@ async def ha_status_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_body",
     description="Show the latest body-composition numbers from your smart scale.",
 )
@@ -21312,7 +19642,7 @@ async def ha_body_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_graph",
     description="Plot one smart-scale body-composition metric over time.",
 )
@@ -21435,7 +19765,7 @@ async def ha_graph_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="ha_help",
     description="How the Home Assistant smart-scale sync works.",
 )
@@ -21539,7 +19869,7 @@ async def ha_help_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_latest",
     description="Show the most recent Strava activity (yours, or another member's).",
 )
@@ -21628,7 +19958,7 @@ async def strava_latest_cmd(
     await interaction.followup.send(**kwargs)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_refresh_maps",
     description="Owner: refresh existing Strava feed maps using the configured map style.",
 )
@@ -21674,7 +20004,7 @@ async def strava_refresh_maps_cmd(
     await interaction.followup.send(text, ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_backfill",
     description="Post Strava activities missed while the integration was offline.",
 )
@@ -21859,7 +20189,7 @@ async def strava_backfill_cmd(
 
 # ---- owner-only webhook subscription management ---------------------------
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_subscribe",
     description="(Owner) Create the Strava webhook push subscription.",
 )
@@ -21907,7 +20237,7 @@ async def strava_subscribe_cmd(interaction: discord.Interaction) -> None:
     await interaction.followup.send(msg, ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_subscription",
     description="(Owner) Strava health: subscription, linked athletes, feed channel.",
 )
@@ -21967,7 +20297,7 @@ async def strava_subscription_cmd(interaction: discord.Interaction) -> None:
     await interaction.followup.send(result, ephemeral=True)
 
 
-@bot.tree.command(
+@app_commands.command(
     name="strava_unsubscribe",
     description="(Owner) Delete the Strava webhook push subscription.",
 )
@@ -22140,106 +20470,6 @@ def _seed_tracked_presence_snapshots() -> None:
                     "Failed to seed tracked presence snapshot for user %s in guild %s",
                     row["user_id"], guild.id,
                 )
-
-
-@bot.event
-async def on_presence_update(
-    before: discord.Member, after: discord.Member,
-) -> None:  # pragma: no cover - discord runtime path
-    """Record status and activity transitions for tracked users only."""
-    if not ENABLE_PRESENCE_TRACKING:
-        return
-    try:
-        if after.guild is None:
-            return
-        if not db.presence_is_tracked(after.guild.id, after.id):
-            return
-        before_acts, after_acts = _record_presence_transition(
-            after.guild.id, before, after,
-        )
-        if before_acts != after_acts:
-            LOG.info(
-                "Activity change for %s in %s: %r -> %r (raw=%s)",
-                after.id, after.guild.id, before_acts, after_acts,
-                [type(a).__name__ + ":" + str(getattr(a, "name", "?"))
-                 for a in after.activities],
-            )
-    except Exception:
-        LOG.exception("Failed to record presence update")
-
-
-@bot.event
-async def on_voice_state_update(
-    member: discord.Member,
-    before: discord.VoiceState,
-    after: discord.VoiceState,
-) -> None:  # pragma: no cover - discord runtime path
-    """Log voice-channel join / leave / move transitions plus mute/deafen ones.
-
-    Channel changes become 'join'/'leave'/'move' rows. Mute and deafen toggles
-    (which also fire this event, usually with no channel change) become
-    'mute_on'/'mute_off'/'deaf_on'/'deaf_off' rows — but only while the member
-    is in a channel, so app.voicetime can turn them into muted/deafened time.
-
-    We define muted = self_mute OR server mute and deafened = self_deaf OR
-    server deaf, recording the two raw signals independently (Discord auto-mutes
-    on deafen, so they usually move together, but the stats keep them apart).
-    A leave needs no synthetic mute_off: voicetime only counts muted/deafened
-    time while in a call, so leaving is already a hard boundary.
-    """
-    if not ENABLE_VOICE_TRACKING:
-        return
-    try:
-        if member.guild is None:
-            return
-        bc, ac = before.channel, after.channel
-        bid = bc.id if bc else None
-        aid = ac.id if ac else None
-
-        def _log(event: str, ch) -> None:
-            db.voice_log_event(
-                member.guild.id, member.id, event,
-                channel_id=ch.id if ch else None,
-                channel_name=ch.name if ch else None,
-            )
-
-        b_muted = bool(before.self_mute or before.mute)
-        a_muted = bool(after.self_mute or after.mute)
-        b_deaf = bool(before.self_deaf or before.deaf)
-        a_deaf = bool(after.self_deaf or after.deaf)
-
-        if bid != aid:
-            # Channel presence changed.
-            if bc is None:
-                _log("join", ac)
-                # A fresh join can't trust `before` (it's the not-in-voice
-                # state), so seed the current mute/deafen so an already-muted
-                # join starts the clock at the join instant.
-                if a_muted:
-                    _log("mute_on", ac)
-                if a_deaf:
-                    _log("deaf_on", ac)
-            elif ac is None:
-                _log("leave", bc)
-                # No mute_off needed on leave (see docstring).
-            else:
-                _log("move", ac)
-                # Mute/deafen carries across a move; only log a real change.
-                if a_muted != b_muted:
-                    _log("mute_on" if a_muted else "mute_off", ac)
-                if a_deaf != b_deaf:
-                    _log("deaf_on" if a_deaf else "deaf_off", ac)
-            return
-
-        # Same channel: a mute/deafen/stream toggle. Only track while in voice.
-        if ac is None:
-            return
-        if a_muted != b_muted:
-            _log("mute_on" if a_muted else "mute_off", ac)
-        if a_deaf != b_deaf:
-            _log("deaf_on" if a_deaf else "deaf_off", ac)
-    except Exception:
-        LOG.exception("Failed to record voice state update")
 
 
 def _seed_voice_state_snapshots() -> None:  # pragma: no cover - discord runtime
@@ -23583,7 +21813,7 @@ def _split_targets_payload(user_id: int) -> dict | None:
     }
 
 
-@bot.tree.command(
+@app_commands.command(
     name="coach",
     description="AI progress report built from all of a member's tracked data.",
 )
@@ -23755,7 +21985,6 @@ async def track_now_cmd(
     )
 
 
-bot.tree.add_command(track_group)
 
 
 # ---------------------------------------------------------------------------
@@ -23894,7 +22123,6 @@ async def voice_stats_cmd(
     )
 
 
-bot.tree.add_command(voice_group)
 
 
 # ---------------------------------------------------------------------------
@@ -24482,7 +22710,6 @@ async def cardio_remove_cmd(
     )
 
 
-bot.tree.add_command(cardio_group)
 
 
 # ---------------------------------------------------------------------------
@@ -25777,7 +24004,7 @@ async def calories_food_lookup_cmd(
     )
 
 
-@bot.tree.command(
+@app_commands.command(
     name="estimate",
     description="AI-estimate calories + protein from words or a photo, and log it.",
 )
@@ -26111,7 +24338,6 @@ async def calories_remind_cmd(
     )
 
 
-bot.tree.add_command(calories_group)
 
 
 # ---------------------------------------------------------------------------
@@ -26482,7 +24708,6 @@ async def protein_stop_cmd(interaction: discord.Interaction) -> None:
     )
 
 
-bot.tree.add_command(protein_group)
 
 
 # ---------------------------------------------------------------------------
@@ -26596,7 +24821,7 @@ def _today_entry_fences(
     return fences
 
 
-@bot.tree.command(
+@app_commands.command(
     name="today",
     description="Today's calories and protein against your daily targets.",
 )
@@ -26735,17 +24960,18 @@ def main() -> None:
 
     Also installs the SIGTERM handler this process has never had. Without it,
     `docker stop` (and every supervisor-initiated restart) waited out the grace
-    period and then SIGKILLed, skipping the Strava/RPC runner cleanup and the
+    period and then SIGKILLed, skipping the RPC runner cleanup and the
     database close, and leaving WAL recovery to the next open.
     """
+    if HEVY_DISABLED:
+        raise SystemExit(EX_CONFIG)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     shutdown_task: asyncio.Task | None = None
 
     def _terminate() -> None:
         nonlocal shutdown_task
-        # bot.close is monkeypatched above to also clean up the aiohttp
-        # runners and scheduled loops. Keep the task so the outer finally block
+        # Keep the shutdown task so the outer finally block
         # can await it; bot.start() may return while Client.close is still
         # draining Discord's aiohttp session.
         if shutdown_task is None:
@@ -26765,11 +24991,7 @@ def main() -> None:
         raise SystemExit(EX_AUTH)
     except discord.PrivilegedIntentsRequired:
         LOG.error(
-            "Discord refused the gateway: this bot requests a privileged "
-            "intent that is not enabled for the application. Open "
-            "https://discord.com/developers/applications -> your app -> Bot -> "
-            "Privileged Gateway Intents and turn on the ones named above, or "
-            "turn off Presence tracking / Mirror members in the dashboard."
+            "Discord refused the gateway intents for the Hevy bridge."
         )
         raise SystemExit(EX_INTENT)
     except KeyboardInterrupt:  # pragma: no cover - interactive only

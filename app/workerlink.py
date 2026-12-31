@@ -1,20 +1,7 @@
-"""RPC bridge between the supervisor (which serves the dashboard) and the bot.
+"""Local control socket for the optional Hevy worker.
 
-Only calls that genuinely need a live Discord gateway cross this boundary --
-listing channels, sending an invite, editing roles, reading moderation state.
-Everything the dashboard can compute from SQLite stays in the supervisor, which
-is why the member page keeps working while the bot is down.
-
-Deliberately NOT proxied: ``today_window``, ``calorie_streak`` and
-``protein_streak``. ``app/webui.py`` calls all three synchronously (:211,
-:430-431), so replacing them with coroutine functions would put coroutine
-objects into ``web.json_response`` and 500 the member endpoint. They live in
-``app/dayspans.py`` and the supervisor calls them directly.
-
-Transport is aiohttp over a unix socket -- no new dependency, no TCP port, and
-filesystem permissions do the access control. ``app/webui.py`` already types
-every injected Discord handler as optional and returns 503 when one is missing,
-so "the bot is offline" reuses a path that has existed since day one.
+The supervisor checks readiness and requests configuration reloads. Personal
+measurements, training, nutrition and scale requests stay in the web process.
 """
 from __future__ import annotations
 

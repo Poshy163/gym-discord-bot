@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 from http.cookies import SimpleCookie
 
-import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from app.db import Database
@@ -195,58 +194,13 @@ def test_settings_round_trip(tmp_path):
         db, _a, _s, client = await _claimed_client(tmp_path)
         try:
             r = await client.post("/api/settings",
-                                  json={"key": "REMINDER_HOUR", "value": "9"})
+                                  json={"key": "BACKUP_HOUR", "value": "9"})
             body = await r.json()
             assert r.status == 200 and body["ok"] and body["effective"]
 
             payload = await (await client.get("/api/settings")).json()
-            field = _find(payload, "REMINDER_HOUR")
+            field = _find(payload, "BACKUP_HOUR")
             assert field["value"] == "9" and field["source"] == "db"
-        finally:
-            await client.close()
-            db.close()
-    _run(go())
-
-
-def test_admin_profile_picker_round_trip_and_dashboard_contract(tmp_path):
-    """The profile picker stores the same CSV contract used by .env.
-
-    Snowflakes stay strings in the browser and the hot setting resolves to a
-    Python set in the worker configuration.
-    """
-    async def go():
-        db, _a, settings, client = await _claimed_client(tmp_path)
-        try:
-            db.upsert_member(
-                1, 100, "alice", "Alice",
-                avatar="https://cdn.example/alice.png",
-            )
-            db.upsert_member(1, 200, "bob", "Bob")
-            saved = await client.post(
-                "/api/settings",
-                json={"key": "ADMIN_USER_IDS", "value": "100,200"},
-            )
-            result = await saved.json()
-            assert saved.status == 200
-            assert result["ok"] and result["needs_restart"] is False
-
-            payload = await (await client.get("/api/settings")).json()
-            field = _find(payload, "ADMIN_USER_IDS")
-            assert field["value"] == "100,200"
-            assert settings.current()["ADMIN_USER_IDS"] == {100, 200}
-
-            members = await (
-                await client.get("/api/members?guild=1")
-            ).json()
-            alice = next(m for m in members["members"] if m["user_id"] == "100")
-            assert alice["display_name"] == "Alice"
-            assert alice["avatar"] == "https://cdn.example/alice.png"
-
-            shell = await (await client.get("/")).text()
-            assert 's.key==="ADMIN_USER_IDS"' in shell
-            assert "Select bot administrators" in shell
-            assert "saveAdminPicker" in shell
-            assert "/api/members?guild=${guild}" in shell
         finally:
             await client.close()
             db.close()
@@ -258,12 +212,12 @@ def test_invalid_value_is_rejected_with_a_field_message(tmp_path):
         db, _a, _s, client = await _claimed_client(tmp_path)
         try:
             r = await client.post("/api/settings",
-                                  json={"key": "REMINDER_HOUR", "value": "99"})
+                                  json={"key": "BACKUP_HOUR", "value": "99"})
             assert r.status == 400
             body = await r.json()
-            assert body["field"] == "REMINDER_HOUR" and body["error"]
+            assert body["field"] == "BACKUP_HOUR" and body["error"]
             # And nothing was stored, so the next boot is unaffected.
-            assert "REMINDER_HOUR" not in db.settings_all()
+            assert "BACKUP_HOUR" not in db.settings_all()
         finally:
             await client.close()
             db.close()
@@ -275,17 +229,17 @@ def test_saving_a_pinned_setting_reports_it_is_not_in_effect(tmp_path):
     moment the pin is removed, but it changes nothing right now."""
     async def go():
         db, _a, _s, client = await _claimed_client(
-            tmp_path, {"REMINDER_HOUR": "21"},
+            tmp_path, {"BACKUP_HOUR": "21"},
         )
         try:
             r = await client.post("/api/settings",
-                                  json={"key": "REMINDER_HOUR", "value": "9"})
+                                  json={"key": "BACKUP_HOUR", "value": "9"})
             body = await r.json()
             assert body["ok"] and body["effective"] is False
             assert body["pinned_by"] == "environment"
 
             field = _find(await (await client.get("/api/settings")).json(),
-                          "REMINDER_HOUR")
+                          "BACKUP_HOUR")
             assert field["pinned"] and field["value"] == "21"
             assert field["stored"] == "9"
         finally:
@@ -337,11 +291,11 @@ def test_non_hot_change_is_staged_as_pending(tmp_path):
         try:
             r = await client.post(
                 "/api/settings",
-                json={"key": "DAILY_UPDATE_HOUR", "value": "9"},
+                json={"key": "HEVY_POLL_MINUTES", "value": "9"},
             )
             assert (await r.json())["needs_restart"] is True
             payload = await (await client.get("/api/settings")).json()
-            assert "DAILY_UPDATE_HOUR" in payload["pending"]
+            assert "HEVY_POLL_MINUTES" in payload["pending"]
         finally:
             await client.close()
             db.close()
@@ -376,7 +330,7 @@ def test_password_change_requires_the_old_one_and_clears_sessions(tmp_path):
             cookies = SimpleCookie()
             cookies.load(login.headers["Set-Cookie"])
             token = cookies[SESSION_COOKIE].value
-            digest = hashlib.sha256(token.encode()).hexdigest()
+            digest = hashlib.sha256(b"personal-v1:" + token.encode()).hexdigest()
             assert db.web_session_valid(digest)
 
             r = await client.post("/api/password",
@@ -399,16 +353,11 @@ def test_password_change_requires_the_old_one_and_clears_sessions(tmp_path):
     _run(go())
 
 
-def test_export_contains_set_values_and_is_authenticated(tmp_path):
+def test_no_plaintext_settings_export(tmp_path):
     async def go():
         db, _a, _s, client = await _claimed_client(tmp_path)
         try:
-            await client.post("/api/settings",
-                              json={"key": "REMINDER_HOUR", "value": "9"})
-            body = await (await client.get("/api/settings/export")).text()
-            assert "REMINDER_HOUR=9" in body
-            # Untouched defaults are not emitted, so the file stays readable.
-            assert "REMINDER_MINUTE=" not in body
+            assert (await client.get("/api/settings/export")).status == 404
         finally:
             await client.close()
             db.close()

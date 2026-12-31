@@ -1,5 +1,7 @@
 # Revo Fitness Client Portal — Reverse-Engineering Notes
 
+> Archived notes. Gym Journal no longer connects to Revo.
+
 > **7 September 2026 Android investigation:** Calendar, raffle, ticket history
 > and prize reads are restored. Revo Android 4.3 obtains a BMA SSO token from
 > Netpulse and passes it to the rewards WebView as `?token=...`. Cookie-only

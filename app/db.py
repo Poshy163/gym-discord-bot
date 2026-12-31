@@ -4850,22 +4850,23 @@ class Database:
         return len(rows), equipments, guild_id
 
     def bests_for_equipment(
-        self, user_id: int, equipments: "Iterable[str]",
+        self, user_id: int, equipments: "Iterable[str]", *, hevy_only: bool = False,
     ) -> dict[str, float]:
         """{equipment: all-time best} for a set of equipments, one query.
 
-        Same semantics as :meth:`previous_best` — per-user, cross-guild,
-        all-time — so the before/after snapshots that word a correction notice
-        cannot disagree with what the PR surfaces show."""
+        The Discord feed must compare only lifts traceable to a Hevy workout.
+        Otherwise even a deletion notice can publish a private manual lift.
+        """
         equips = [str(e) for e in equipments if e]
         if not equips:
             return {}
         placeholders = ",".join("?" * len(equips))
+        source = "AND hevy_workout_id IS NOT NULL " if hevy_only else ""
         with self._conn() as c:
             rows = c.execute(
                 f"SELECT equipment, MAX(weight_kg) AS best FROM lifts "
                 f"WHERE user_id = ? AND equipment IN ({placeholders}) "
-                f"GROUP BY equipment",
+                f"{source}GROUP BY equipment",
                 (user_id, *equips),
             ).fetchall()
         return {str(r["equipment"]): float(r["best"]) for r in rows}
@@ -5300,8 +5301,23 @@ class Database:
             )
         return removed
 
+    def correct_bodyweight(self, owner_id: int, row_id: int, kg: float) -> None:
+        """Correct one value without breaking its scale identity or composition."""
+        with self._conn() as c:
+            if not c.execute(
+                "UPDATE bodyweights SET weight_kg=? WHERE id=? AND user_id=?",
+                (kg, row_id, owner_id),
+            ).rowcount:
+                raise ValueError("Weigh-in not found.")
+            newest = c.execute(
+                "SELECT id FROM bodyweights WHERE user_id=? "
+                "ORDER BY recorded_at DESC, id DESC LIMIT 1", (owner_id,),
+            ).fetchone()
+            if newest["id"] == row_id:
+                self._apply_bodyweight_protein_link(c, 0, owner_id, kg)
+
     def web_delete_bodyweight(
-        self, guild_id: int, row_id: int, actor_name: str,
+        self, guild_id: int, row_id: int, actor_name: str, *, owner_id: int | None = None,
     ) -> bool:
         """Delete one weigh-in from the dashboard, with its body metrics.
 
@@ -5313,7 +5329,7 @@ class Database:
                 "WHERE id = ?",
                 (row_id,),
             ).fetchone()
-            if row is None:
+            if row is None or (owner_id is not None and row["user_id"] != owner_id):
                 return False
             c.execute("DELETE FROM bodyweights WHERE id = ?", (row_id,))
             # A duplicate timestamp is unusual but legal in the legacy schema.
@@ -5329,6 +5345,21 @@ class Database:
                     "WHERE user_id = ? AND recorded_at = ?",
                     (row["user_id"], row["recorded_at"]),
                 )
+            if owner_id is not None:
+                latest = c.execute(
+                    "SELECT weight_kg FROM bodyweights WHERE user_id=? "
+                    "ORDER BY recorded_at DESC, id DESC LIMIT 1", (owner_id,),
+                ).fetchone()
+                if latest:
+                    self._apply_bodyweight_protein_link(c, 0, owner_id, latest["weight_kg"])
+                elif c.execute(
+                    "SELECT 1 FROM protein_bw_links WHERE user_id=?", (owner_id,),
+                ).fetchone():
+                    # Stop displaying a target derived from a deleted weight.
+                    # Preserve the ratio for the next weigh-in.
+                    self._nutrition_tracking_off(
+                        c, owner_id, "Personal", 0, targets.MACRO_PROTEIN,
+                    )
             self._audit(
                 c, guild_id, "data", "bodyweight_delete",
                 actor_name=actor_name, subject_id=row["user_id"],
@@ -7447,17 +7478,23 @@ class Database:
         write a target row — the caller sets the initial target and every later
         :meth:`set_bodyweight` re-derives it. Global per user."""
         with self._conn() as c:
-            c.execute(
-                """
-                INSERT INTO protein_bw_links
-                    (user_id, grams_per_kg, username, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (user_id) DO UPDATE SET
-                    grams_per_kg = excluded.grams_per_kg,
-                    username     = excluded.username
-                """,
-                (user_id, float(grams_per_kg), username, _normalize_iso(None)),
-            )
+            self._write_protein_link(c, user_id, username, grams_per_kg)
+
+    @staticmethod
+    def _write_protein_link(
+        c: sqlite3.Connection, user_id: int, username: str | None, grams_per_kg: float,
+    ) -> None:
+        c.execute(
+            """
+            INSERT INTO protein_bw_links
+                (user_id, grams_per_kg, username, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (user_id) DO UPDATE SET
+                grams_per_kg = excluded.grams_per_kg,
+                username     = excluded.username
+            """,
+            (user_id, float(grams_per_kg), username, _normalize_iso(None)),
+        )
 
     def protein_bw_link_get(self, user_id: int) -> sqlite3.Row | None:
         """The user's protein<->bodyweight link row, or None when not linked."""
@@ -9009,27 +9046,31 @@ class Database:
         self, guild_id: int, user_id: int, username: str, *,
         kcal: float | None, weekend_kcal: float | None,
         protein_g: float | None, weekend_protein_g: float | None,
-        actor_name: str,
+        actor_name: str, grams_per_kg: float | None = None,
     ) -> None:
         """Save all four target fields from the dashboard, and audit it.
 
-        Unlike the Discord commands, the dashboard form shows every field at
-        once, so every field is explicit: a blank weekday value means "stop
-        tracking this macro", and a blank weekend value means "no separate
-        weekend target" — not "leave whatever was there". That's why this takes
-        plain values rather than :data:`KEEP`.
+        Blank weekday values stop tracking that macro. Blank weekend values
+        remove the corresponding override. An explicit bodyweight ratio takes
+        precedence over both fixed protein fields and applies seven days a week.
         """
         with self._conn() as c:
-            # The dashboard form is an explicit, full declaration of the protein
-            # target (there is no "bodyweight" option here), so any save breaks a
-            # bodyweight link — exactly like Discord's `/protein setup <n>` and
-            # `/protein stop` do. Without this, the link survives a web edit and
-            # the next weigh-in silently re-arms or overwrites what the user just
-            # set here. Done directly on the open connection because _conn isn't
-            # reentrant (its BEGIN IMMEDIATE would clash with a nested call).
-            c.execute(
-                "DELETE FROM protein_bw_links WHERE user_id = ?", (user_id,),
-            )
+            if grams_per_kg is None:
+                c.execute("DELETE FROM protein_bw_links WHERE user_id = ?", (user_id,))
+            else:
+                # Read, derive and save together so a concurrent scale poll
+                # cannot land between choosing the weight and enabling the link.
+                latest = c.execute(
+                    "SELECT weight_kg FROM bodyweights WHERE user_id = ? "
+                    "ORDER BY recorded_at DESC, id DESC LIMIT 1", (user_id,),
+                ).fetchone()
+                if latest is None:
+                    raise ValueError("Log a weigh-in before linking protein to weight.")
+                grams = latest["weight_kg"] * grams_per_kg
+                if not math.isfinite(grams) or not 0 < round(grams) <= _BW_LINK_MAX_TARGET_G:
+                    raise ValueError("Choose a ratio that gives a target of 1 to 500 g.")
+                protein_g, weekend_protein_g = round(grams), None
+                self._write_protein_link(c, user_id, username, grams_per_kg)
             pairs = (
                 (targets.MACRO_KCAL, kcal, weekend_kcal),
                 (targets.MACRO_PROTEIN, protein_g, weekend_protein_g),

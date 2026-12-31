@@ -1,9 +1,4 @@
-"""Tests for the Hevy glue inside app.bot that doesn't need a live Discord/Hevy.
-
-Focused on the body-measurement write-back: it is the only Hevy path that
-*writes* to a member's external account, so its guards (feature flag, not
-linked, nothing worth sending, API failure) are the ones worth pinning down.
-"""
+"""Offline tests for the Hevy workout bridge and the local data boundary."""
 from __future__ import annotations
 
 import os
@@ -12,7 +7,7 @@ os.environ.setdefault("DB_PATH", ":memory:")
 os.environ.setdefault("DISCORD_TOKEN", "test-token-not-used")
 
 import asyncio  # noqa: E402
-from datetime import datetime, timedelta, timezone  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
@@ -29,95 +24,81 @@ class _SyncLoop:
         return func(*args)
 
 
-@pytest.fixture()
-def push_env(monkeypatch):
-    """Hevy enabled, push on, a linked account, and a recording fake client."""
-    monkeypatch.setattr(bot_mod, "HEVY_PUSH_BODYWEIGHT", True, raising=False)
-    monkeypatch.setattr(bot_mod, "_hevy_enabled", lambda: True)
-    monkeypatch.setattr(bot_mod.bot, "loop", _SyncLoop(), raising=False)
-    monkeypatch.setattr(
-        bot_mod.db, "hevy_get", lambda uid: {"api_key_enc": "enc"},
-    )
-    monkeypatch.setattr(hevy_client, "decrypt_key", lambda token: "plain-key")
-    pushed: list[tuple] = []
-
-    def _push(api_key, date, fields):
-        pushed.append((api_key, date, fields))
-        return "created"
-
-    monkeypatch.setattr(hevy_client, "push_body_measurement", _push)
-    return pushed
-
-
 def _run(coro):
     return asyncio.run(coro)
 
 
-def test_push_sends_weight_and_scale_metrics(push_env):
-    out = _run(bot_mod._hevy_push_bodyweight(
-        7, 82.4,
-        datetime(2026, 6, 1, 7, 30, tzinfo=timezone.utc),
-        {"body_fat_pct": {"value": 18.5}, "fat_free_mass_kg": {"value": 65.0}},
-    ))
-    assert out == "created"
-    api_key, date, fields = push_env[0]
-    assert api_key == "plain-key"
-    assert date == "2026-06-01"
-    assert fields == {
-        "weight_kg": 82.4, "fat_percent": 18.5, "lean_mass_kg": 65.0,
+@pytest.mark.parametrize("force", [False, True])
+def test_workout_sync_cannot_read_or_share_body_measurements(events_env, monkeypatch, force):
+    from unittest.mock import AsyncMock, MagicMock
+
+    db = events_env.db
+    db.set_bodyweight(0, 7, 88.4)
+    db.hevy_mark_synced(7)
+    db.hevy_mark_backfilled(7)
+    db.hevy_set_profile(7, "tester", "https://hevy.com/user/tester")
+    # Stale environment and database values should never revive this path.
+    monkeypatch.setenv("HEVY_PUSH_BODYWEIGHT", "true")
+    monkeypatch.setattr(bot_mod, "HEVY_PUSH_BODYWEIGHT", True, raising=False)
+    monkeypatch.setattr(bot_mod, "_hevy_enabled", lambda: True)
+    monkeypatch.setattr(bot_mod, "_integration_display_name", AsyncMock(return_value="User"))
+    monkeypatch.setattr(bot_mod, "_hevy_templates", AsyncMock(return_value={}))
+    monkeypatch.setattr(bot_mod, "_hevy_routines", AsyncMock(return_value={}))
+    monkeypatch.setattr(bot_mod, "_hevy_workout_total", AsyncMock(return_value=1))
+    monkeypatch.setattr(bot_mod, "_hevy_deep_backfill", AsyncMock(return_value=0))
+    monkeypatch.setattr(hevy_client, "decrypt_key", lambda token: "plain-key")
+    channel = SimpleNamespace(send=AsyncMock())
+    monkeypatch.setattr(bot_mod, "HEVY_FEED_CHANNEL_ID", 77)
+    monkeypatch.setattr(bot_mod.bot, "get_channel", lambda _: channel)
+    workout = {
+        "id": "w1", "title": "Training",
+        "start_time": "2026-08-19T13:16:09+00:00",
+        "exercises": [{"title": "Bench Press (Barbell)",
+                       "sets": [{"weight_kg": 100, "reps": 5}]}],
     }
+    for name in ("fetch_recent_workouts", "fetch_workouts"):
+        monkeypatch.setattr(hevy_client, name, lambda *a, **kw: [workout])
+    forbidden = MagicMock(side_effect=AssertionError("private scale operation"))
+    for name in ("fetch_body_measurements", "push_body_measurement"):
+        monkeypatch.setattr(hevy_client, name, forbidden)
+    for name in (
+        "bodyweight_history", "set_bodyweight", "get_latest_bodyweight",
+        "add_body_metrics", "hevy_claim_measurement_sync", "list_ha_accounts",
+    ):
+        monkeypatch.setattr(db, name, forbidden)
+
+    result = _run(bot_mod._hevy_sync_account(events_env.row(), force_backfill=force))
+
+    assert result["new"] == 1 and result["lifts"] == 1
+    channel.send.assert_awaited_once()
+    assert "88.4" not in str(channel.send.await_args.kwargs["embed"].to_dict())
+    assert not any(key.startswith("weigh_ins") for key in result)
+    assert events_env.row()["measurements_synced_at"] is None
+    forbidden.assert_not_called()
 
 
-def test_push_sends_weight_alone_when_there_is_no_scale_data(push_env):
-    assert _run(bot_mod._hevy_push_bodyweight(7, 80.0)) == "created"
-    assert push_env[0][2] == {"weight_kg": 80.0}
+def test_private_lifts_never_contribute_to_hevy_records_or_corrections(events_env):
+    from app.parser import Lift
 
-
-def test_push_reads_a_naive_timestamp_as_utc(push_env, monkeypatch):
-    """A naive timestamp is stamped UTC before the local-day conversion, so it
-    cannot land a day out or raise on the comparison."""
-    from zoneinfo import ZoneInfo
-
-    monkeypatch.setattr(bot_mod, "DISPLAY_TZ", ZoneInfo("Australia/Adelaide"))
-    # Naive 2026-06-01T21:30 -> UTC -> 2026-06-02T07:00 Adelaide.
-    _run(bot_mod._hevy_push_bodyweight(7, 80.0, datetime(2026, 6, 1, 21, 30)))  # noqa: DTZ001
-    assert push_env[0][1] == "2026-06-02"
-
-
-def test_push_is_skipped_when_the_setting_is_off(push_env, monkeypatch):
-    monkeypatch.setattr(bot_mod, "HEVY_PUSH_BODYWEIGHT", False, raising=False)
-    assert _run(bot_mod._hevy_push_bodyweight(7, 80.0)) is None
-    assert push_env == []
-
-
-def test_push_is_skipped_for_an_unlinked_member(push_env, monkeypatch):
-    monkeypatch.setattr(bot_mod.db, "hevy_get", lambda uid: None)
-    assert _run(bot_mod._hevy_push_bodyweight(7, 80.0)) is None
-    assert push_env == []
-
-
-def test_push_is_skipped_when_the_weight_is_implausible(push_env):
-    """The scale-glitch guard lives in the mapper, so nothing reaches Hevy."""
-    assert _run(bot_mod._hevy_push_bodyweight(7, 6553.5)) is None
-    assert push_env == []
-
-
-def test_push_swallows_a_rejected_key(push_env, monkeypatch):
-    """The weigh-in is already in the database by the time this runs — a Hevy
-    outage or a revoked key must never surface as a failed weigh-in."""
-    def _boom(*_a, **_k):
-        raise hevy_client.HevyAuthError("nope")
-
-    monkeypatch.setattr(hevy_client, "push_body_measurement", _boom)
-    assert _run(bot_mod._hevy_push_bodyweight(7, 80.0)) is None
-
-
-def test_push_swallows_a_transport_failure(push_env, monkeypatch):
-    def _boom(*_a, **_k):
-        raise hevy_client.HevyError("timeout")
-
-    monkeypatch.setattr(hevy_client, "push_body_measurement", _boom)
-    assert _run(bot_mod._hevy_push_bodyweight(7, 80.0)) is None
+    db = events_env.db
+    db.add_lifts(
+        guild_id=0, user_id=7, username="Private",
+        lifts=[Lift(equipment="bench press", weight_kg=113.5, reps=5,
+                    raw="private", confident=True, structured=True)],
+    )
+    events_env.seed("w1", [100.0])
+    result = bot_mod._hevy_import_workout(7, 42, "User", {
+        "id": "w2", "title": "Training", "start_time": "2026-08-19T13:16:09+00:00",
+        "exercises": [{"title": "Bench Press (Barbell)",
+                       "sets": [{"weight_kg": 120, "reps": 5}]}],
+    })
+    assert result["prs"] == {"bench press": (120, 100)}
+    _, notice = _run(bot_mod._hevy_apply_event(
+        events_env.row(), {"kind": "deleted", "workout_id": "w2"}, {}, "User",
+    ))
+    assert "100kg" in notice.fields[0].value
+    assert "113.5" not in str(notice.to_dict())
+    assert db.bests_for_equipment(7, ["bench press"]) == {"bench press": 113.5}
 
 
 def test_lift_free_workout_still_builds_a_feed_embed():
@@ -133,323 +114,6 @@ def test_lift_free_workout_still_builds_a_feed_embed():
     # No "0 kg volume" line for a session that lifted nothing.
     assert "volume" not in (embed.description or "")
     assert "12" in (embed.description or "")
-
-
-def test_push_dates_the_entry_in_the_display_timezone(push_env, monkeypatch):
-    """Hevy keys measurements by calendar date, and every other calendar day in
-    this bot is local. Dating in UTC would file an ordinary Adelaide morning
-    weigh-in under the previous day, and let two different local days collide
-    on a single Hevy entry (the second silently overwriting the first)."""
-    from zoneinfo import ZoneInfo
-
-    monkeypatch.setattr(bot_mod, "DISPLAY_TZ", ZoneInfo("Australia/Adelaide"))
-    # 2026-08-16T21:30Z is Monday 07:00 in Adelaide (UTC+9:30) — a normal
-    # morning weigh-in that UTC would misfile as Sunday the 16th.
-    _run(bot_mod._hevy_push_bodyweight(
-        7, 80.0, datetime(2026, 8, 16, 21, 30, tzinfo=timezone.utc),
-    ))
-    assert push_env[0][1] == "2026-08-17"
-
-
-def test_two_weigh_ins_on_one_local_day_share_a_hevy_entry(push_env, monkeypatch):
-    """The flip side of the same rule: a morning and an evening weigh-in on the
-    same local day must collapse onto one date, which is what makes the
-    create-then-merge path idempotent."""
-    from zoneinfo import ZoneInfo
-
-    monkeypatch.setattr(bot_mod, "DISPLAY_TZ", ZoneInfo("Australia/Adelaide"))
-    morning = datetime(2026, 8, 16, 21, 30, tzinfo=timezone.utc)   # Mon 07:00
-    evening = datetime(2026, 8, 17, 10, 30, tzinfo=timezone.utc)   # Mon 20:00
-    _run(bot_mod._hevy_push_bodyweight(7, 80.0, morning))
-    _run(bot_mod._hevy_push_bodyweight(7, 80.5, evening))
-    assert [call[1] for call in push_env] == ["2026-08-17", "2026-08-17"]
-
-
-# ---------------------------------------------------------------------------
-# Two-way bodyweight reconcile (recurring)
-# ---------------------------------------------------------------------------
-
-class _Row(dict):
-    """Stands in for a sqlite3.Row (which supports both [] and .keys())."""
-
-
-@pytest.fixture()
-def reconcile_env(monkeypatch, tmp_path):
-    from zoneinfo import ZoneInfo
-    from app.db import Database
-
-    monkeypatch.setattr(bot_mod, "HEVY_PUSH_BODYWEIGHT", True, raising=False)
-    monkeypatch.setattr(bot_mod, "_hevy_enabled", lambda: True)
-    monkeypatch.setattr(bot_mod, "DISPLAY_TZ", ZoneInfo("UTC"))
-    monkeypatch.setattr(bot_mod, "MAX_WEIGHT_KG", 500, raising=False)
-    monkeypatch.setattr(bot_mod.bot, "loop", _SyncLoop(), raising=False)
-    monkeypatch.setattr(hevy_client, "decrypt_key", lambda token: "plain-key")
-
-    database = Database(tmp_path / "gym.sqlite3")
-    monkeypatch.setattr(bot_mod, "db", database)
-
-    pushed: list[tuple] = []
-    monkeypatch.setattr(
-        hevy_client, "push_body_measurement",
-        lambda api_key, day, fields: pushed.append((day, fields)) or "created",
-    )
-
-    def _remote(entries):
-        monkeypatch.setattr(
-            hevy_client, "fetch_body_measurements",
-            lambda api_key, limit=200: list(entries),
-        )
-
-    database.hevy_link(7, 42, "enc")
-    return SimpleNamespace(
-        db=database, pushed=pushed, set_remote=_remote,
-        row=lambda: database.hevy_get(7),
-    )
-
-
-
-def test_reconcile_fills_each_side_with_what_the_other_is_missing(reconcile_env):
-    """The headline behaviour: an existing member's history merges both ways on
-    the first poll after linking — nothing is duplicated, nothing is lost."""
-    env = reconcile_env
-    # The bot knows about two days Hevy has never seen.
-    env.db.set_bodyweight(42, 7, 82.4,
-                          recorded_at=datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc))
-    env.db.set_bodyweight(42, 7, 81.9,
-                          recorded_at=datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc))
-    # Hevy knows about one day the bot has never seen, plus one they share.
-    env.set_remote([
-        {"date": "2026-08-05", "weight_kg": 81.9},
-        {"date": "2026-07-20", "weight_kg": 83.2, "fat_percent": 19.0,
-         "lean_mass_kg": 64.0},
-    ])
-
-    out = _run(bot_mod._hevy_reconcile_measurements(env.row()))
-
-    assert out == {"pushed": 1, "imported": 1, "metrics": 0}
-    # Only the day Hevy lacked was pushed; the shared day was left alone.
-    assert [day for day, _ in env.pushed] == ["2026-08-01"]
-    # The day only Hevy had is now a real weigh-in, at local midday.
-    history = env.db.bodyweight_history(42, 7, limit=50)
-    assert [round(r["weight_kg"], 1) for r in history] == [83.2, 82.4, 81.9]
-    assert history[0]["recorded_at"].startswith("2026-07-20T12:00")
-    # ...with its body composition alongside it.
-    fat = env.db.body_metric_history(7, "body_fat_pct", limit=10)
-    assert [round(p["value"], 1) for p in fat] == [19.0]
-
-
-def test_reconcile_runs_once_and_is_a_noop_when_forced_again(reconcile_env):
-    """Re-running must not double-log: everything imported the first time is now
-    one of the bot's own days, so the second pass sees both sides agreeing."""
-    env = reconcile_env
-    env.set_remote([{"date": "2026-07-20", "weight_kg": 83.2}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 1
-    # Marked done, so an ordinary poll skips it entirely.
-    assert env.row()["measurements_synced_at"] is not None
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row())) == {
-        "pushed": 0, "imported": 0, "metrics": 0,
-    }
-    # Even forced, it finds nothing new — no duplicate weigh-in.
-    out = _run(bot_mod._hevy_reconcile_measurements(env.row(), force=True))
-    assert out == {"pushed": 0, "imported": 0, "metrics": 0}
-    assert len(env.db.bodyweight_history(42, 7, limit=50)) == 1
-
-
-def test_reconcile_catches_up_an_already_linked_account(reconcile_env):
-    """The marker is NULL for every account linked before this existed, which is
-    what makes them pick the merge up on their next ordinary poll."""
-    env = reconcile_env
-    assert env.row()["measurements_synced_at"] is None
-    env.set_remote([{"date": "2026-07-20", "weight_kg": 83.2}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 1
-
-
-def test_reconcile_ignores_a_circumference_only_entry(reconcile_env):
-    """Hevy lets an entry record only tape measurements. That describes no
-    weigh-in and must not become one."""
-    env = reconcile_env
-    env.set_remote([{"date": "2026-07-20", "waist": 80.0, "chest_cm": 95.0}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 0
-    assert env.db.bodyweight_history(42, 7, limit=50) == []
-
-
-def test_reconcile_rejects_an_implausible_remote_weight(reconcile_env):
-    env = reconcile_env
-    env.set_remote([{"date": "2026-07-20", "weight_kg": 6553.5}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 0
-    assert env.db.bodyweight_history(42, 7, limit=50) == []
-
-
-def test_reconcile_leaves_the_marker_unset_when_hevy_is_unreachable(reconcile_env,
-                                                                    monkeypatch):
-    """A failed fetch must not count as "reconciled", or the one chance to merge
-    is burned by a transient outage."""
-    env = reconcile_env
-
-    def _boom(*_a, **_k):
-        raise hevy_client.HevyError("timeout")
-
-    monkeypatch.setattr(hevy_client, "fetch_body_measurements", _boom)
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row())) == {
-        "pushed": 0, "imported": 0, "metrics": 0,
-    }
-    assert env.row()["measurements_synced_at"] is None
-
-
-def test_reconcile_is_skipped_when_the_push_setting_is_off(reconcile_env,
-                                                           monkeypatch):
-    env = reconcile_env
-    monkeypatch.setattr(bot_mod, "HEVY_PUSH_BODYWEIGHT", False, raising=False)
-    env.set_remote([{"date": "2026-07-20", "weight_kg": 83.2}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row())) == {
-        "pushed": 0, "imported": 0, "metrics": 0,
-    }
-    assert env.row()["measurements_synced_at"] is None
-
-
-def test_reconcile_reruns_once_the_marker_goes_stale(reconcile_env):
-    """The gap this closes: the reconcile used to claim its marker once and
-    never again, so the *import* direction was a one-shot. A weigh-in the member
-    recorded in Hevy the following week — from a scale that writes there — could
-    never reach the bot, while the push direction kept mirroring continuously.
-    """
-    env = reconcile_env
-    env.set_remote([{"date": "2026-07-20", "weight_kg": 83.2}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 1
-
-    # A new Hevy-side weigh-in, and an immediate poll: still inside the TTL, so
-    # the claim is refused and nothing is walked.
-    env.set_remote([
-        {"date": "2026-07-20", "weight_kg": 83.2},
-        {"date": "2026-07-27", "weight_kg": 82.8},
-    ])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 0
-
-    # Age the marker past the TTL, exactly as the passage of time would.
-    stale = datetime.now(timezone.utc) - bot_mod._HEVY_RECONCILE_TTL - timedelta(minutes=1)
-    env.db.hevy_mark_measurements_synced(7, stale)
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 1
-    days = [r["recorded_at"][:10]
-            for r in env.db.bodyweight_history(42, 7, limit=50)]
-    assert days == ["2026-07-20", "2026-07-27"]
-    # ...and the marker is fresh again, so the next poll is a no-op.
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 0
-
-
-def test_reconcile_fills_composition_for_a_day_the_bot_already_weighed(
-    reconcile_env,
-):
-    """Hevy carries fat/lean on some entries and not others (2 of this account's
-    30), and a member can add them days after the weight. The weigh-in itself is
-    the bot's own and must not be touched — but the composition beside it was
-    previously unreachable, because a day both sides know was skipped entirely.
-    """
-    env = reconcile_env
-    env.db.set_bodyweight(
-        42, 7, 103.3,
-        recorded_at=datetime(2026, 8, 21, 6, 30, tzinfo=timezone.utc),
-    )
-    env.set_remote([{"date": "2026-08-21", "weight_kg": 103.3,
-                     "lean_mass_kg": 82.02, "fat_percent": 20.6}])
-
-    out = _run(bot_mod._hevy_reconcile_measurements(env.row()))
-
-    assert out == {"pushed": 0, "imported": 0, "metrics": 2}
-    # The member's own weigh-in is untouched — one row, at its own timestamp.
-    history = env.db.bodyweight_history(42, 7, limit=50)
-    assert len(history) == 1
-    assert history[0]["recorded_at"].startswith("2026-08-21T06:30")
-    fat = env.db.body_metric_history(7, "body_fat_pct", limit=10)
-    assert [round(p["value"], 1) for p in fat] == [20.6]
-
-    # Idempotent: a later run adds nothing, because add_body_metrics dedupes.
-    stale = datetime.now(timezone.utc) - bot_mod._HEVY_RECONCILE_TTL - timedelta(minutes=1)
-    env.db.hevy_mark_measurements_synced(7, stale)
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["metrics"] == 0
-
-
-def test_reconcile_refuses_to_import_ancient_history(reconcile_env, monkeypatch):
-    """The bug that put a lone 2025 weigh-in on a 2026 chart: a year-old Hevy
-    entry lands in a stretch with no other data, where the trend either side of
-    it is pure interpolation across the gap."""
-    env = reconcile_env
-    env.db.set_bodyweight(42, 7, 103.9,
-                          recorded_at=datetime(2026, 8, 19, 12, 0, tzinfo=timezone.utc))
-    env.set_remote([
-        {"date": "2025-11-06", "weight_kg": 103.0},   # far outside the horizon
-        {"date": "2026-08-18", "weight_kg": 104.0},   # recent — still imported
-    ])
-
-    out = _run(bot_mod._hevy_reconcile_measurements(env.row()))
-
-    assert out["imported"] == 1
-    days = [r["recorded_at"][:10]
-            for r in env.db.bodyweight_history(42, 7, limit=50)]
-    assert "2025-11-06" not in days
-    assert "2026-08-18" in days
-    # Pushing outward is deliberately not age-limited — filling Hevy's own
-    # history costs the member nothing.
-    assert [day for day, _ in env.pushed] == ["2026-08-19"]
-
-
-def test_reconcile_cannot_double_import_a_day_with_a_stale_view(reconcile_env,
-                                                                 monkeypatch):
-    """The production symptom: two identical 103.0 kg rows at the same instant.
-
-    The "days Hevy has that the bot doesn't" set is computed once, before the
-    import loop starts writing, and bodyweights has no unique constraint to
-    reject a repeat. This pins the guard by making that view permanently stale --
-    whatever made it stale in production -- and asserting the day still lands
-    exactly once.
-    """
-    env = reconcile_env
-    monkeypatch.setattr(env.db, "bodyweight_history", lambda *a, **k: [])
-    env.set_remote([{"date": "2026-08-18", "weight_kg": 103.0}])
-
-    first = _run(bot_mod._hevy_reconcile_measurements(env.row(), force=True))
-    second = _run(bot_mod._hevy_reconcile_measurements(env.row(), force=True))
-
-    assert first["imported"] == 1
-    assert second["imported"] == 0
-    monkeypatch.undo()
-    history = env.db.bodyweight_history(42, 7, limit=50)
-    assert len(history) == 1, f"double import: {[dict(r) for r in history]}"
-
-
-def test_reconcile_claim_blocks_a_concurrent_run(reconcile_env):
-    """A second run holding the same stale account row must not start. The claim
-    is an atomic UPDATE ... WHERE measurements_synced_at IS NULL, so only the
-    writer that actually matched a NULL row proceeds."""
-    env = reconcile_env
-    stale = env.row()
-    assert stale["measurements_synced_at"] is None
-    assert env.db.hevy_claim_measurement_sync(7) is True
-    # The loser still believes it has work to do, and must bail anyway.
-    assert env.db.hevy_claim_measurement_sync(7) is False
-    assert _run(bot_mod._hevy_reconcile_measurements(stale)) == {
-        "pushed": 0, "imported": 0, "metrics": 0,
-    }
-    # Releasing hands the retry back.
-    env.db.hevy_release_measurement_sync(7)
-    assert env.row()["measurements_synced_at"] is None
-
-
-def test_reconcile_hands_the_claim_back_when_hevy_fails(reconcile_env,
-                                                         monkeypatch):
-    """Claiming before the work must not cost the retry: a transient outage has
-    to leave the marker NULL, or the one chance to merge is burned."""
-    env = reconcile_env
-
-    def _boom(*_a, **_k):
-        raise hevy_client.HevyError("timeout")
-
-    monkeypatch.setattr(hevy_client, "fetch_body_measurements", _boom)
-    _run(bot_mod._hevy_reconcile_measurements(env.row()))
-    assert env.row()["measurements_synced_at"] is None
-
-    # ...and the retry then works.
-    env.set_remote([{"date": "2026-08-18", "weight_kg": 104.0}])
-    assert _run(bot_mod._hevy_reconcile_measurements(env.row()))["imported"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1033,33 +697,6 @@ def test_shape_backfill_stops_on_transient_failure(events_env, monkeypatch):
     assert _run(bot_mod._hevy_backfill_shapes(env.row(), "key")) == 0
     # Still pending: the next poll retries rather than losing it.
     assert env.db.hevy_unshaped_workouts(7) == ["old-1"]
-
-
-def test_release_note_posts_exactly_once(events_env, monkeypatch):
-    from unittest.mock import AsyncMock
-
-    env = events_env
-    sent: list = []
-    channel = SimpleNamespace(send=AsyncMock(side_effect=lambda **kw: sent.append(kw)))
-    monkeypatch.setattr(bot_mod, "HEVY_FEED_CHANNEL_ID", 999, raising=False)
-    monkeypatch.setattr(bot_mod.bot, "get_channel", lambda cid: channel)
-
-    _run(bot_mod._announce_release_notes())
-    _run(bot_mod._announce_release_notes())   # crash-loop / double on_ready
-
-    assert len(sent) == 1
-    embed = sent[0]["embed"]
-    assert "TL;DR" in (embed.description or "")
-    assert len(embed.description) <= 4096
-
-
-def test_release_note_is_dropped_without_a_channel(events_env, monkeypatch):
-    """The claim is kept even when there is nowhere to post: a stale release
-    note surfacing the day a feed channel is finally set is worse than none."""
-    env = events_env
-    monkeypatch.setattr(bot_mod, "HEVY_FEED_CHANNEL_ID", None, raising=False)
-    _run(bot_mod._announce_release_notes())
-    assert env.db.app_meta_claim(bot_mod._RELEASE_NOTE_KEY) is False
 
 
 # ---------------------------------------------------------------------------

@@ -48,7 +48,8 @@ def _act(**kw):
 def test_refresh_maps_command_is_owner_only(monkeypatch):
     from unittest.mock import AsyncMock
     from app.features import INTEGRATION_COMMANDS
-    assert "strava_refresh_maps" in INTEGRATION_COMMANDS
+    assert "strava_refresh_maps" not in INTEGRATION_COMMANDS
+    assert bot_mod.bot.tree.get_command("strava_refresh_maps") is None
     refresh = AsyncMock()
     monkeypatch.setattr(bot_mod, "_strava_refresh_maps", refresh)
     monkeypatch.setattr(bot_mod, "_is_owner", lambda _: False)

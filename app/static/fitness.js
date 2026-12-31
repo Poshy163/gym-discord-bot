@@ -1,0 +1,436 @@
+import {
+    esc, date, dateTime, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
+} from './ui.js';
+
+const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 2});
+const amount = (value, unit) => value == null ? '—' : `${number(value)} ${unit}`;
+const weight = (value, bw) => bw && !value ? 'Bodyweight' :
+    `${bw ? 'BW + ' : ''}${amount(value, 'kg')}`;
+const title = text => esc(text.charAt(0).toUpperCase() + text.slice(1));
+const difficulty = {easy: 'Easy', just_right: 'Just right', hard: 'Hard'};
+const pace = {gentle: 'Gentle', standard: 'Standard', aggressive: 'Aggressive'};
+
+function button(action, label, symbol, i = '', classes = '') {
+    return `<button type="button" class="${classes}" data-do="${action}" data-index="${i}">
+        ${symbol ? icon(symbol) : ''}${esc(label)}</button>`;
+}
+
+function controls(kind, i, name, edit = true) {
+    const control = (op, symbol, cls) =>
+        `<button type="button" class="icon ${cls}" aria-label="${op} ${esc(name)}"
+            data-do="${kind}-${op.toLowerCase()}" data-index="${i}">${icon(symbol)}</button>`;
+    return `<div class="actions">${edit ? control('Edit', 'edit', '') : ''}
+        ${control('Delete', 'trash', 'danger')}</div>`;
+}
+
+function field(label, name, value, attrs = '') {
+    return `<label>${label}<input name="${name}" value="${esc(value ?? '')}" ${attrs}></label>`;
+}
+
+function numeric(label, key, value, max, min = 0, attrs = '') {
+    return field(label, key, value, `type="number" inputmode="decimal" step="any" min="${min}" max="${max}" ${attrs}`);
+}
+
+function select(label, name, choices, active) {
+    return `<label>${label}<select name="${name}">${Object.entries(choices).map(([value, text]) =>
+        `<option value="${value}" ${value === active ? 'selected' : ''}>${text}</option>`
+    ).join('')}</select></label>`;
+}
+
+function timestamp(item) {
+    return field('Date and time', 'logged_at', localInput(item?.logged_at ?? null),
+                 'type="datetime-local" required');
+}
+
+function submit(action, item = null) {
+    return async fields => {
+        // Preserve the original offset and sub-minute precision on unrelated edits.
+        if (item && fields.logged_at === localInput(item.logged_at)) delete fields.logged_at;
+        await mutate({...fields, action, id: item?.id});
+    };
+}
+
+function progress(label, value, max, unit) {
+    return `<div class="meter"><div class="row"><span class="muted">${label}</span>
+        <span>${amount(value, unit)}${max ? ` / ${amount(max, unit)}` : ''}</span></div>
+        ${max ? `<progress aria-label="${label}" max="${Number(max)}" value="${Math.min(value, max)}"></progress>` : ''}
+        </div>`;
+}
+
+function liftTrend(history) {
+    if (history.length < 2) return '';
+    const values = history.slice(0, 30).reverse().map(r => r.weight_kg);
+    const lo = Math.min(...values);
+    const hi = Math.max(...values);
+    const points = values.map((v, i) => {
+        const x = i * 300 / (values.length - 1);
+        const y = hi === lo ? 22 : 41 - 38 * (v - lo) / (hi - lo);
+        return `${x.toFixed(2)},${y.toFixed(2)}`;
+    }).join(' ');
+    return `<div class="accent">
+        <svg class="spark" viewBox="0 0 300 44" preserveAspectRatio="none" role="img"
+            aria-label="Last ${values.length} lifts, from ${values[0]} to ${values.at(-1)} kg">
+            <polyline points="${points}" fill="none" stroke="currentColor" stroke-width="2.5"
+                stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+        </svg>
+        <div class="row muted"><span>Last ${values.length} lifts</span>
+            <span>${amount(lo, 'kg')} – ${amount(hi, 'kg')}</span></div>
+        </div>`;
+}
+
+// Keep long histories available without creating thousands of DOM elements at login.
+function table(container, labels, items, renderRow, empty) {
+    if (!items.length) {
+        container.innerHTML = `<p class="muted">${empty}</p>`;
+        return;
+    }
+    container.innerHTML = `<div class="scroll"><table><thead><tr>
+        ${labels.map(label => `<th scope="col">${label}</th>`).join('')}
+        </tr></thead><tbody></tbody></table></div><button type="button">Show more</button>`;
+    const tbody = container.querySelector('tbody');
+    const more = container.querySelector('button');
+    let shown = 0;
+    const append = () => {
+        const batch = items.slice(shown, shown + 10);
+        tbody.insertAdjacentHTML('beforeend', batch.map((item, i) =>
+            `<tr>${renderRow(item, shown + i).map(value => `<td>${value}</td>`).join('')}</tr>`
+        ).join(''));
+        shown += batch.length;
+        if (shown === items.length) more.remove();
+    };
+    more.onclick = append;
+    append();
+}
+
+function liftForm(data, item, isGoal = false) {
+    const action = isGoal ? 'goal' : 'lift';
+    const label = isGoal ? (item ? 'Edit goal' : 'Set lift goal') : (item ? 'Edit lift' : 'Log lift');
+    const names = [...new Set(data.bests.map(b => b.equipment))];
+    const load = isGoal ? numeric('Target (kg)', 'target_kg', item?.target_kg, 500, 0.01, 'required') :
+        `<div class="grid">${numeric('Weight (kg)', 'weight_kg', item?.weight_kg, 500, 0, 'required')}
+            ${field('Reps', 'reps', item?.reps, 'type="number" min="1" max="1000" inputmode="numeric"')}</div>`;
+    dialog(label, `
+        ${field('Exercise', 'equipment', item?.equipment,
+            `list="exercise-list" maxlength="100" required ${isGoal && item ? 'readonly' : ''}`)}
+        <datalist id="exercise-list">${names.map(n => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        ${load}
+        <label><input type="checkbox" name="bw" value="1" ${item?.bw ? 'checked' : ''}>
+            Weight added to bodyweight</label>
+        ${isGoal ? '' : timestamp(item)}`,
+        fields => submit(action, item)({...fields, bw: Boolean(fields.bw)}));
+}
+
+function cardioForm(item = null, program = null) {
+    const details = program ?
+        `<p>${esc(program.name)} · ${esc(segments(program))}</p>` :
+        field('Activity', 'activity', item?.activity, 'maxlength="80" required placeholder="Cycling"') +
+        numeric('Minutes', 'minutes', item?.minutes, 600, 1, 'required');
+    dialog(item ? 'Edit cardio' : 'Log cardio', details +
+        select('How did it feel?', 'difficulty', difficulty, item?.difficulty ?? 'just_right') +
+        timestamp(item),
+        fields => submit('cardio', item)({...fields, program_id: program?.id}));
+}
+
+function segments(item) {
+    return item.segments.map(s => [
+        s.minutes + ' min', s.activity, s.level == null ? '' : 'level ' + s.level,
+        s.incline_degrees == null ? '' : 'incline ' + s.incline_degrees,
+        s.speed == null ? '' : 'speed ' + s.speed,
+    ].filter(Boolean).join(' ')).join(', ');
+}
+
+function programForm(item) {
+    dialog(item ? 'Edit cardio program' : 'New cardio program',
+        field('Name', 'name', item?.name, `required maxlength="100" ${item ? 'readonly' : ''}`) +
+        field('Activities', 'text', item ? segments(item) : '',
+              'required maxlength="2000" placeholder="15m bike level 4, 10m rower"') +
+        select('Progression pace', 'pace', pace, item?.pace ?? 'standard') +
+        `<p class="muted">Log a session and rate the effort to adjust the next workout.</p>`,
+        submit('program'));
+}
+
+async function syncStrava(btn) {
+    btn.disabled = true;
+    btn.textContent = 'Syncing…';
+    try {
+        await request('/api/strava/sync', {});
+        await reload();
+        toast('Strava workouts updated.');
+    } catch (err) {
+        toast(err.message);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sync Strava';
+    }
+}
+
+function linkedWorkouts(view, data) {
+    const {hevy, apple, strava} = data;
+    const section = (name, lastSync, button = '') => {
+        const panel = document.createElement('section');
+        panel.className = 'panel stack';
+        panel.innerHTML = `<div class="row"><h2>${name} workouts</h2>${button}</div>
+            ${lastSync ? `<span class="muted">Last sync ${esc(dateTime(lastSync))}</span>` : ''}
+            <div data-workouts></div>`;
+        view.append(panel);
+        return panel.querySelector('[data-workouts]');
+    };
+    const when = row => row.started_at ? esc(dateTime(row.started_at)) : '—';
+    const metrics = row => [
+        row.duration_s ? amount(row.duration_s / 60, 'min') : '—',
+        row.distance_m ? amount(row.distance_m / 1000, 'km') : '—',
+    ];
+    if (hevy?.linked || hevy?.workouts?.length) {
+        table(section('Hevy', hevy.last_synced_at), ['When', 'Workout', 'Lifts'], hevy.workouts ?? [],
+            row => [when(row), esc(row.title || 'Workout'), number(row.lifts_linked)],
+            'No workouts imported yet.');
+    }
+    if (strava?.linked) {
+        table(section('Strava', strava.last_synced_at, button('sync', 'Sync Strava')),
+            ['When', 'Workout', 'Activity', 'Duration', 'Distance'], strava.workouts,
+            row => [when(row), esc(row.title), esc(row.activity), ...metrics(row)],
+            'Sync Strava to see your last 90 days of workouts.');
+    }
+    if (apple?.length) {
+        table(section('Apple Health'), ['When', 'Activity', 'Duration', 'Distance', 'Active energy'],
+            apple, row => [when(row), esc(row.activity), ...metrics(row), amount(row.active_kcal, 'kcal')]);
+    }
+}
+
+function training(view, data) {
+    const {lifts, bests, goals, cardio, programs, stats} = data;
+    view.innerHTML = `<div class="row"><h1>Training</h1>
+        <div class="actions">${button('cardio', 'Log cardio', 'heart')}
+        ${button('lift', 'Log lift', 'plus', '', 'primary')}</div></div>
+        <div class="grid">
+            <section class="panel stack">
+                <div class="row"><h2>Personal bests</h2><span class="tag">${stats.exercises} exercises</span></div>
+                ${bests.length ? `<select aria-label="Exercise" data-best>
+                    ${bests.map((b, i) => `<option value="${i}">${title(b.equipment)}${b.bw ? ' (BW +)' : ''}</option>`).join('')}
+                    </select><div data-result class="stack" aria-live="polite"></div>` :
+                    '<p class="muted">Log your first lift to start tracking personal bests.</p>'}
+            </section>
+            <section class="panel stack">
+                <div class="row"><h2>Lift goals</h2>${button('goal', 'Set goal', 'target')}</div>
+                ${goals.map((g, i) => `<div>
+                    <div class="row"><strong>${title(g.equipment)}</strong>${controls('goal', i, g.equipment + ' goal')}</div>
+                    ${progress(g.bw ? 'Added load' : 'Best', g.current_best, g.target_kg, 'kg')}</div>`
+                ).join('') || '<p class="muted">Choose an exercise and set a target weight.</p>'}
+            </section>
+        </div>
+        <section class="panel stack">
+            <div class="row"><h2>Lift history</h2>
+                <select aria-label="Filter lift history" data-filter><option value="">All exercises</option>
+                    ${[...new Set(bests.map(r => r.equipment))].map(name =>
+                        `<option value="${esc(name)}">${title(name)}</option>`).join('')}
+                </select>
+            </div>
+            <div data-lifts></div>
+        </section>
+        <section class="panel stack">
+            <div class="row"><h2>Cardio programs</h2>${button('program', 'New program', 'plus')}</div>
+            ${programs.map((item, i) => `<div class="row"><div><strong>${esc(item.name)}</strong>
+                <div class="muted">${esc(segments(item))} · ${esc(item.pace)} pace</div></div>
+                <div class="actions">${button('program-log', 'Log session', 'heart', i)}
+                    ${controls('program', i, item.name)}</div></div>`
+            ).join('') || '<p class="muted">Save a routine that adapts to your effort after each session.</p>'}
+        </section>
+        <section class="panel stack">
+            <div class="row"><h2>Cardio history</h2><span class="tag">${amount(stats.cardio_minutes, 'min')}</span></div>
+            <div data-cardio></div>
+        </section>`;
+
+    const best = view.querySelector('[data-best]');
+    if (best) {
+        best.value = String(bests.findIndex(b => b.equipment === lifts[0].equipment && b.bw === lifts[0].bw));
+        best.onchange = () => {
+            const record = bests[best.value];
+            const history = lifts.filter(l => l.equipment === record.equipment && l.bw === record.bw);
+            view.querySelector('[data-result]').innerHTML = `
+                <div><div class="stat">${weight(record.best, record.bw)}</div>
+                <span class="muted">Set on ${esc(date(record.set_on))}</span></div>
+                ${liftTrend(history)}
+                <div class="row"><span class="muted">Latest lift</span>
+                <strong>${weight(history[0].weight_kg, record.bw)}</strong></div>`;
+        };
+        best.onchange();
+    }
+    const filter = view.querySelector('[data-filter]');
+    filter.onchange = () => {
+        const entries = filter.value ? lifts.filter(l => l.equipment === filter.value) : lifts;
+        table(view.querySelector('[data-lifts]'), ['Exercise', 'Load', ''], entries,
+            row => [`${title(row.equipment)}<small>${esc(dateTime(row.logged_at))}</small>`,
+                    weight(row.weight_kg, row.bw) + (row.reps ? `<small>${esc(row.reps)} reps</small>` : ''),
+                    row.hevy ? '<span class="tag">Hevy</span>' :
+                        controls('lift', row.id, row.equipment)], 'No lifts logged.');
+    };
+    filter.onchange();
+    table(view.querySelector('[data-cardio]'), ['Activity', 'Duration', ''], cardio,
+        (row, i) => [
+            `<div style="white-space:normal">${esc(row.multi ? segments(row) : row.activity)}</div>
+             <small>${esc(dateTime(row.logged_at))}</small>`,
+            `${amount(row.minutes, 'min')}<small>${esc(difficulty[row.difficulty] ?? row.difficulty)}</small>`,
+            controls('cardio', i, row.activity, !row.multi),
+        ], 'No cardio sessions logged.');
+    linkedWorkouts(view, data);
+}
+
+function mealForm(item) {
+    dialog(item ? 'Edit meal' : 'Log meal',
+        field('Food or note', 'note', item?.note, 'maxlength="250" placeholder="Lunch"') +
+        `<div class="grid">${numeric('Calories (kcal)', 'kcal', item?.kcal, 6000)}
+        ${numeric('Protein (g)', 'protein_g', item?.protein_g, 400)}</div>` + timestamp(item),
+        submit('meal', item));
+}
+
+function foodForm(item) {
+    dialog(item ? 'Edit saved food' : 'Save food',
+        field('Food name', 'display', item?.display, `required maxlength="100" ${item ? 'readonly' : ''}`) +
+        `<div class="grid">${numeric('Calories per serving (kcal)', 'kcal', item?.kcal, 6000, 0.01, 'required')}
+        ${numeric('Protein per serving (g)', 'protein_g', item?.protein_g, 400)}</div>`,
+        submit('food'));
+}
+
+function recipeForm(item) {
+    dialog(item ? 'Edit saved meal' : 'Save a meal',
+        field('Meal name', 'display', item?.display, `required maxlength="100" ${item ? 'readonly' : ''}`) +
+        field('Saved foods', 'text', item?.text, 'required maxlength="1000" placeholder="2x eggs, toast"') +
+        '<p class="muted">Enter up to 12 saved foods, separated by commas. Change a food to update the meal.</p>',
+        submit('recipe'));
+}
+
+function savedItems(container, items, kind) {
+    table(container, [kind === 'recipe' ? 'Meal per serving' : 'Food per serving', ''], items,
+        (item, i) => {
+            const missing = item.missing?.length;
+            const macros = missing ? 'Missing ' + esc(item.missing.join(', ')) :
+                amount(item.kcal, 'kcal') + (item.protein_g == null ? '' : ` · ${amount(item.protein_g, 'g')} protein`);
+            return [
+                `${esc(item.display)}<small>${macros}</small>`,
+                `<div class="actions">${missing ? '' : button(kind + '-log', 'Log', 'plus', i)}
+                    ${controls(kind, i, item.display)}</div>`,
+            ];
+        }, 'Save foods you eat often to log them by serving.');
+}
+
+function logFood(food) {
+    dialog('Log ' + food.display,
+        numeric('Servings', 'servings', 1, 100, 0.01, 'required') + timestamp(),
+        fields => mutate({
+            action: 'meal', note: `${number(fields.servings)} × ${food.display}`,
+            kcal: food.kcal * Number(fields.servings),
+            protein_g: food.protein_g == null ? null : food.protein_g * Number(fields.servings),
+            logged_at: fields.logged_at,
+        }), 'Log meal');
+}
+
+function targetForm(t, ratio) {
+    const form = dialog('Nutrition targets', `<div class="grid">
+        ${numeric('Daily calories (kcal)', 'kcal', t.kcal, 20000, 0.01)}
+        ${numeric('Daily protein (g)', 'protein_g', ratio ? null : t.protein_g, 500, 0.01)}
+        ${numeric('Weekend calories (kcal)', 'weekend_kcal', t.weekend_kcal, 20000, 0.01)}
+        ${numeric('Weekend protein (g)', 'weekend_protein_g', t.weekend_protein_g, 500, 0.01)}
+        </div><p class="muted">Leave weekend fields blank to use the daily targets all week.
+        Clear a daily target to switch it off.</p>
+        ${numeric('Protein per kg of bodyweight (g/kg)', 'grams_per_kg', ratio, 10, 0.01)}
+        <p class="muted">A ratio replaces both fixed protein targets and updates with each new
+        weigh-in. Clear it to use fixed targets.</p>`, submit('targets'));
+    const perKg = form.elements.grams_per_kg;
+    perKg.oninput = () => {
+        form.elements.protein_g.disabled = form.elements.weekend_protein_g.disabled = !!perKg.value;
+    };
+    perKg.oninput();
+}
+
+function maintenance(m) {
+    if (!m) return '';
+    return `<section class="panel stack">
+        <div class="row"><h2>Estimated maintenance</h2><span class="tag">Last 30 days</span></div>
+        ${m.reason ? `<p class="muted">${title(m.reason)}.</p>` :
+            `<div class="row"><div class="stat">≈ ${amount(Math.round(m.tdee_kcal), 'kcal/day')}</div>
+            <span class="muted">Based on ${number(m.weighins)} weigh-ins and
+            ${number(m.logged_days)} days of food logs.</span></div>`}
+        </section>`;
+}
+
+function nutrition(view, data) {
+    const {today, foods, meals, recipes = []} = data;
+    view.innerHTML = `<div class="row"><h1>Nutrition</h1>
+        <div class="actions">${button('targets', 'Targets', 'target')}
+        ${button('meal', 'Log meal', 'plus', '', 'primary')}</div></div>
+        <div class="grid">
+            <section class="panel stack">
+                <h2>Today’s calories</h2><div class="stat">${amount(today.kcal, 'kcal')}</div>
+                ${today.target_kcal ? progress('Daily target', today.kcal, today.target_kcal, 'kcal') :
+                    '<p class="muted">No calorie target set.</p>'}
+            </section>
+            <section class="panel stack">
+                <h2>Today’s protein</h2><div class="stat">${amount(today.protein_g, 'g')}</div>
+                ${today.target_protein_g ? progress('Daily target', today.protein_g, today.target_protein_g, 'g') :
+                    '<p class="muted">No protein target set.</p>'}
+                ${data.grams_per_kg ? `<span class="muted">Linked to weight at ${amount(data.grams_per_kg, 'g/kg')}</span>` : ''}
+            </section>
+        </div>
+        ${maintenance(data.maintenance)}
+        <section class="panel stack">
+            <div class="row"><h2>Saved foods</h2><div class="actions">
+                ${foods.length ? button('recipe', 'Save meal', 'plus') : ''}
+                ${button('food', 'Add food', 'plus')}</div></div>
+            ${recipes.length ? '<div data-recipes></div>' : ''}
+            <div data-foods></div>
+        </section>
+        <section class="panel stack">
+            <div class="row"><h2>Meal history</h2>
+                <label>Filter by day<input type="date" data-day></label>
+            </div>
+            <div class="muted" data-totals aria-live="polite"></div>
+            <div data-meals></div>
+        </section>`;
+    savedItems(view.querySelector('[data-foods]'), foods, 'food');
+    if (recipes.length) savedItems(view.querySelector('[data-recipes]'), recipes, 'recipe');
+    const day = view.querySelector('[data-day]');
+    day.onchange = () => {
+        const entries = day.value ? meals.filter(row => localInput(row.logged_at).slice(0, 10) === day.value) : meals;
+        const total = key => entries.reduce((sum, row) => sum + (row[key] ?? 0), 0);
+        view.querySelector('[data-totals]').textContent = day.value && entries.length ?
+            `${amount(total('kcal'), 'kcal')} · ${amount(total('protein_g'), 'g')} protein` : '';
+        table(view.querySelector('[data-meals]'), ['Food', 'Intake', ''], entries,
+            row => [`${esc(row.note || 'Meal')}<small>${esc(dateTime(row.logged_at))}</small>`,
+                    `${amount(row.kcal, 'kcal')}<small>${amount(row.protein_g, 'g')} protein</small>`,
+                    controls('meal', row.id, row.note || 'meal')],
+            'No meals logged.');
+    };
+    day.onchange();
+}
+
+export function renderFitness(view, tab, data) {
+    const page = document.createElement('div');
+    page.className = 'stack';
+    if (tab === 'training') training(page, data);
+    else nutrition(page, data);
+    view.replaceChildren(page);
+    page.addEventListener('click', event => {
+        const btn = event.target.closest('[data-do]');
+        if (!btn) return;
+        const {do: action, index: i} = btn.dataset;
+        if (action === 'sync') return syncStrava(btn);
+        const [kind, op] = action.split('-');
+        const list = {
+            cardio: data.cardio, goal: data.goals, program: data.programs, food: data.foods, recipe: data.recipes,
+        }[kind];
+        const item = i === '' ? null : list ? list[i] :
+            (kind === 'lift' ? data.lifts : data.meals).find(row => String(row.id) === i);
+        if (op === 'delete') {
+            const name = item.equipment || item.name || item.activity || item.note || 'this meal';
+            return confirmDelete(`Delete ${kind} “${name}”?`,
+                {action: kind + '_delete', id: item.id, equipment: item.equipment, name: item.name});
+        }
+        if (kind === 'lift' || kind === 'goal') liftForm(data, item, kind === 'goal');
+        if (kind === 'cardio') cardioForm(item);
+        if (kind === 'program') op === 'log' ? cardioForm(null, item) : programForm(item);
+        if (kind === 'food') op === 'log' ? logFood(item) : foodForm(item);
+        if (kind === 'recipe') op === 'log' ? logFood(item) : recipeForm(item);
+        if (kind === 'meal') mealForm(item);
+        if (kind === 'targets') targetForm(data.targets, data.grams_per_kg);
+    });
+}

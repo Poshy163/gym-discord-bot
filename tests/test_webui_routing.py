@@ -52,22 +52,22 @@ def test_every_nav_tab_has_a_route(tmp_path):
     async def go():
         db, client = await _logged_in(tmp_path)
         try:
-            for slug, _icon in DASHBOARD_TABS:
+            for slug in DASHBOARD_TABS:
                 r = await client.get(f"/{slug}")
                 assert r.status == 200, f"/{slug} is in the nav but not routed"
-                assert "Gym Dashboard" in await r.text()
+                assert "Gym Journal" in await r.text()
         finally:
             await client.close()
             db.close()
     _run(go())
 
 
-def test_member_deep_link_serves_the_dashboard(tmp_path):
+def test_other_member_profiles_are_unavailable(tmp_path):
     async def go():
         db, client = await _logged_in(tmp_path)
         try:
             r = await client.get("/members/123456789")
-            assert r.status == 200
+            assert r.status == 404
         finally:
             await client.close()
             db.close()
@@ -80,7 +80,7 @@ def test_tab_routes_do_not_shadow_the_api_or_auth(tmp_path):
     async def go():
         db, client = await _logged_in(tmp_path)
         try:
-            assert (await client.get("/api/guilds")).status == 200
+            assert (await client.get("/api/me")).status == 200
             assert (await client.get("/healthz")).status == 200
             assert (await client.get("/logo.svg")).status == 200
             r = await client.get("/setup", allow_redirects=False)
@@ -103,7 +103,7 @@ def test_unknown_path_is_not_swallowed(tmp_path):
 
 
 def test_deep_link_survives_the_login_round_trip(tmp_path):
-    """Without ?next=, a bookmarked member page would dump you on the overview
+    """Without ?next=, a bookmarked weight page would dump you on the overview
     after logging in and make you navigate back to where you asked to go."""
     async def go():
         db, app = _stack(tmp_path)
@@ -113,16 +113,16 @@ def test_deep_link_survives_the_login_round_trip(tmp_path):
                                               "password2": PASSWORD})
             await client.post("/logout")
 
-            r = await client.get("/members/42?guild=7", allow_redirects=False)
+            r = await client.get("/weight?range=90", allow_redirects=False)
             assert r.status == 302
             assert "next=" in r.headers["Location"]
 
             r = await client.post(
-                "/login?next=%2Fmembers%2F42%3Fguild%3D7",
+                "/login?next=%2Fweight%3Frange%3D90",
                 data={"password": PASSWORD}, allow_redirects=False,
             )
             assert r.status == 302
-            assert r.headers["Location"] == "/members/42?guild=7"
+            assert r.headers["Location"] == "/weight?range=90"
         finally:
             await client.close()
             db.close()
@@ -191,7 +191,7 @@ def test_safe_next_rejects_everything_that_is_not_a_local_path(hostile):
 @pytest.mark.parametrize("ok", [
     "/overview",
     "/members/42",
-    "/members/42?guild=7",
+    "/weight?range=90",
     "/settings",
 ])
 def test_safe_next_passes_local_paths_through(ok):
@@ -206,8 +206,8 @@ def test_tab_list_is_injected_into_the_page(tmp_path):
         try:
             body = await (await client.get("/overview")).text()
             assert "/*TABS*/" not in body
-            for slug, _icon in DASHBOARD_TABS:
-                assert f'"{slug}"' in body
+            for slug in DASHBOARD_TABS:
+                assert f'href="/{slug}"' in body
         finally:
             await client.close()
             db.close()
@@ -222,21 +222,12 @@ def test_dashboard_shell_has_responsive_accessible_navigation(tmp_path):
             body = await (await client.get("/overview")).text()
             assert 'class="skip-link" href="#view"' in body
             assert 'aria-label="Dashboard sections"' in body
-            assert 'aria-label="Discord server"' in body
+            assert 'aria-label="Discord server"' not in body
             assert 'id="toast" role="status" aria-live="polite"' in body
-            assert "aria-current=\"page\"" in body
-            assert "@media (max-width:720px)" in body
-            assert "prefers-reduced-motion:reduce" in body
-            assert 'event.key!=="/"' in body
-            assert 'id="connectionState" role="status" aria-live="polite"' in body
-            assert 'id="themeBtn"' in body
-            assert 'data-theme="light"' in body
-            assert '<meta name="theme-color" content="#0b0e14">' in body
-            assert ':root[data-theme="light"] nav{' in body
-            assert 'aria-label="${esc(s.label)}"' in body
-            assert 'class="pill faint revo-cache"' in body
-            assert 'function connectionState(kind,detail)' in body
-            assert 'function refreshConnectionAge()' in body
+            assert 'id="theme"' in body
+            css = await (await client.get("/static/style.css")).text()
+            assert '@media(max-width:760px)' in css
+            assert 'nav a[aria-current]' in css
         finally:
             await client.close()
             db.close()
