@@ -218,12 +218,35 @@ export function sampleLoader(panel) {
     };
 }
 
+export function coverageTable(report) {
+    const date = value => value ? dayLabel(value) : '—';
+    return `<div class="scroll"><table aria-label="Stored iPhone data">
+        <thead><tr><th>Type</th><th>Records</th><th>First</th><th>Latest</th></tr></thead>
+        <tbody>${report.series.map(row => `<tr><td>${esc(row.label)}</td><td>${number(row.count)}</td>
+            <td>${date(row.first)}</td><td>${date(row.last)}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <p>${number(report.samples)} health samples · ${number(report.workout_ids)} workout IDs · ${number(report.routes)} GPS tracks</p>
+    <small>Dates use each record’s start time. Counts cover saved records across all imports. Steps and sleep count samples. One workout can have multiple IDs. Your phone’s log counts individual sends, including retries.</small>`;
+}
+
 export async function renderHealth(view, data) {
     view.innerHTML = `<div class="row"><div><h1>Health</h1><small data-count></small></div>
         <div class="actions"><a class="button primary" href="/settings#iphone">${icon('settings')} iPhone sync</a>
             <button data-import>${icon('upload')} Import JSON</button></div></div>
+        <details class="panel health-coverage"><summary>Import coverage</summary><div data-coverage></div></details>
         <div class="stack health-page"><div class="panel empty" role="status">Opening daily readings…</div></div>`;
     view.querySelector('[data-import]').onclick = () => importApple();
+    const inventory = view.querySelector('.health-coverage');
+    inventory.ontoggle = async () => {
+        if (!inventory.open) return;
+        const box = inventory.querySelector('[data-coverage]');
+        box.innerHTML = '<small role="status">Counting stored records…</small>';
+        try {
+            box.innerHTML = coverageTable(await request('/api/health/coverage'));
+        } catch {
+            box.innerHTML = '<small role="alert">Could not count records. Reopen this panel to retry.</small>';
+        }
+    };
     const root = view.querySelector('.health-page');
     const {days, samples} = await request('/api/health');
     if (!view.contains(root)) return;

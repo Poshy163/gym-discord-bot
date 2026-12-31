@@ -1,5 +1,9 @@
 /* Daily readings use the journal theme and the same spacing as the other tabs. */
 .health-page button:disabled {cursor:default}
+.panel.health-coverage {padding-block:12px}
+.health-coverage summary {font-size:.94rem}
+.health-coverage td:nth-child(n+2),.health-coverage th:nth-child(n+2) {text-align:right}
+.health-coverage p {margin:12px 0 4px}
 .health-empty {min-height:310px;justify-items:center}
 .health-empty h2 {color:var(--text)}
 .health-empty p {max-width:465px}

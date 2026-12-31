@@ -121,6 +121,35 @@ def test_unrelated_simultaneous_sports_keep_separate_routes_and_measurements(db)
     assert get_route(db, 42, swim["route_id"]) == [swim_point]
 
 
+def test_same_sport_and_times_keep_conflicting_recordings_separate(db):
+    watch = _run(source="Watch", distanceKm=0.9, activeKcal=20, route=[POINT])
+    other = _run(id=OTHER_ID, source="Phone", distanceKm=4, activeKcal=350,
+                 route=[dict(POINT, lon=137)])
+    assert import_phone(db, 42, _page(watch, other)) == {
+        "accepted": 2, "duplicates": 0, "rejected": 0, "routes": 2,
+    }
+    assert import_phone(db, 42, _page(other, watch))["duplicates"] == 2
+    # A known UUID still identifies its original recording despite a correction.
+    assert import_phone(db, 42, _page(_run(distanceKm=4, activeKcal=350, avgHr=90)))["duplicates"] == 1
+    rows = {w["source_name"]: w for w in _apple(db)}
+    assert {(w["distance_m"], w["active_kcal"], w["avg_heart_rate"]) for w in rows.values()} == {
+        (900, 20, 90), (4000, 350, None),
+    }
+    assert get_route(db, 42, rows["Watch"]["route_id"]) == watch["route"]
+    assert get_route(db, 42, rows["Phone"]["route_id"]) == other["route"]
+
+
+@pytest.mark.parametrize(("distance", "energy"), [
+    (0.904, 20.1), (4, None), (None, 350), (4, 21), (0.95, 350),
+])
+def test_exact_time_match_tolerates_rounding_missing_or_one_conflicting_metric(db, distance, energy):
+    result = import_phone(db, 42, _page(
+        _run(source="Watch", distanceKm=0.9, activeKcal=20),
+        _run(id=OTHER_ID, source="Phone", distanceKm=distance, activeKcal=energy),
+    ))
+    assert result == {"accepted": 1, "duplicates": 1, "rejected": 0}
+
+
 def _paused_pair(db):
     old = apple_health.parse_workout({
         "activity": "Cycling", "uuid": "historical", "duration_s": 3010,
@@ -140,6 +169,12 @@ def test_paused_recording_matches_legacy_summary_despite_end_time_difference(db)
     assert ride["active_kcal"] == 210.42 and ride["distance_m"] == 7345.6
     assert ride["avg_heart_rate"] == 126 and ride["max_heart_rate"] == 153
     assert get_route(db, 42, ride["route_id"]) == [POINT]
+
+
+@pytest.mark.parametrize(("energy", "duplicates"), [(210.52, 1), (210.53, 0)])
+def test_paused_recording_includes_tenth_kcal_rounding_boundary(db, energy, duplicates):
+    incoming = dict(_paused_pair(db), activeKcal=energy)
+    assert import_phone(db, 42, _page(incoming))["duplicates"] == duplicates
 
 
 def test_already_saved_pair_groups_on_read_and_retains_both_sources(db):

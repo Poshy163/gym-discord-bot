@@ -102,6 +102,7 @@ dialog.route-viewer {
 }
 .route-summary strong {font-size:1.48rem;letter-spacing:-.035em;font-weight:600}
 .route-summary div:first-child strong {color:var(--accent)}
+.route-info .route-caution {padding:10px 0 0;color:var(--amber)}
 .route-graph {padding-top:17px}
 .route-key {gap:4px;padding-block:8px}
 .route-key button.link,.route-key button[data-play] {min-height:44px}

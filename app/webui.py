@@ -17,8 +17,14 @@ from aiohttp import web
 from yarl import URL
 
 from . import (
-    personal, personal_apple, personal_health, personal_phone, personal_strava,
-    personal_workouts, targets,
+    personal,
+    personal_apple,
+    personal_coverage,
+    personal_health,
+    personal_phone,
+    personal_strava,
+    personal_workouts,
+    targets,
 )
 from .personal_scale import PersonalScale
 
@@ -634,6 +640,9 @@ def build_app(
     async def health_summary(request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(health_history.read, db, _uid(), _display_tz()))
 
+    async def health_coverage(request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(personal_coverage.inventory, db, _uid(), _display_tz()))
+
     async def health_day(request: web.Request) -> web.Response:
         return web.json_response(await asyncio.to_thread(
             personal_health.day_detail, db, _uid(), _display_tz(),
@@ -702,6 +711,7 @@ def build_app(
         web.post("/api/apple/phone", phone_settings),
         web.get("/api/apple/routes/{rid}", route_points),
         web.get("/api/health", health_summary),
+        web.get("/api/health/coverage", health_coverage),
         web.get("/api/health/day", health_day),
         web.get("/api/settings", api_settings), web.post("/api/settings", api_settings_set),
         web.post("/api/settings/apply", api_settings_apply),

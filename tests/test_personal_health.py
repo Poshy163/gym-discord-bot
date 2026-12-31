@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from app import personal_coverage
 from app import personal_health as health
 from app.db import Database
 
@@ -56,6 +57,28 @@ def _workout():
     return {"id": "FA989638-2ACF-4EF7-BAB7-A61D689D4149", "type": "Running",
             "start": MORNING, "end": DAY + "T08:30:00Z", "durationMin": 30,
             "activeKcal": 200, "route": [{"t": MORNING, "lat": 10, "lon": 10}]}
+
+
+def test_import_coverage_counts_ids_across_replays_and_date_boundaries(db):
+    page = _page(_series("heart_rate", _sample(1, 90), _sample(2, 100, DAY + "T16:00:00Z")),
+                 workouts=[_workout()], sleep=[_sleep(3, "deep", MORNING, DAY + "T09:00:00Z")])
+    tz = ZoneInfo("Australia/Adelaide")
+    health.ingest(db, OWNER, page)
+    health.ingest(db, OWNER, page)
+    health.ingest(db, OTHER, _page(_series("heart_rate", _sample(4, 66))))
+    report = personal_coverage.inventory(db, OWNER, tz)
+    assert report["samples"] == 3 and report["routes"] == report["workout_ids"] == 1
+    assert len(report["series"]) == 9
+    series = {row["label"]: row for row in report["series"]}
+    assert series["Workouts"]["count"] == series["Sleep"]["count"] == 1
+    assert series["Heart rate"] == {"label": "Heart rate", "count": 2,
+                                   "first": DAY, "last": "2024-06-02"}
+    assert series["Steps"]["count"] == 0 and series["Steps"]["first"] is None
+    assert personal_coverage.inventory(db, OTHER, UTC)["routes"] == 0
+    # A sparse rowid range and a record on the batch boundary must be counted once.
+    with db._conn() as c:
+        c.execute("UPDATE phone_health_sample SET rowid=rowid+19999 WHERE user_id=?", (OWNER,))
+    assert personal_coverage.inventory(db, OWNER, tz) == report
 
 
 def test_all_nine_data_types_are_owner_bound_and_replay_safe(db):
@@ -121,6 +144,42 @@ def test_watch_and_phone_use_uncovered_time_and_one_instantaneous_source(db):
     assert stats["days"] == [{"date": DAY, "steps": 87, "active_kcal": 65.25,
                                "exercise_minutes": 30}]
     assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 8
+
+
+def test_watch_interval_covers_its_start_but_not_its_end(db):
+    end = DAY + "T08:05:00Z"
+    page = _page(_series(
+        "step_count", _sample(1, 100, MORNING, end),
+        _sample(2, 40, MORNING, source=PHONE),
+        _sample(3, 50, DAY + "T08:04:59Z", source=PHONE),
+        _sample(4, 110, end, source=PHONE), _sample(5, 6, end, source=PHONE),
+    ))
+    history = health.DailyHistory()
+    assert health.ingest(db, OWNER, page)["samples"] == 5
+    assert health.ingest(db, OWNER, page)["repeated_samples"] == 5
+    # Both distinct phone samples at the endpoint count.
+    assert history.read(db, OWNER, UTC)["days"] == [{"date": DAY, "steps": 216}]
+    # If another Watch interval starts there, it wins from that instant.
+    next_interval = _sample(6, 25, end, DAY + "T08:06:00Z")
+    health.ingest(db, OWNER, _page(_series("step_count", next_interval)))
+    assert history.read(db, OWNER, UTC)["days"] == [{"date": DAY, "steps": 125}]
+    assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 6
+
+
+@pytest.mark.parametrize(("kind", "field"), [
+    ("step_count", "steps"), ("active_energy", "active_kcal"),
+    ("apple_exercise_time", "exercise_minutes"),
+])
+def test_zero_readings_remain_visible_but_do_not_mask_a_positive_source(db, kind, field):
+    end = DAY + "T08:10:00Z"
+    later = DAY + "T09:00:00Z"
+    history = health.DailyHistory()
+    health.ingest(db, OWNER, _page(_series(kind, _sample(1, 0, MORNING, end), _sample(2, 0, later))))
+    assert history.read(db, OWNER, UTC)["days"] == [{"date": DAY, field: 0}]
+    health.ingest(db, OWNER, _page(_series(kind, _sample(3, 10, MORNING, end, PHONE),
+                                            _sample(4, 5, later, source=PHONE))))
+    assert history.read(db, OWNER, UTC) == {"days": [{"date": DAY, field: 15}], "samples": 4}
+    assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 4
 
 
 def test_midnight_steps_are_proportional_but_only_one_raw_record(db):
@@ -275,6 +334,21 @@ def test_weight_overlay_uses_inclusive_30_minutes_without_losing_raw_samples(db)
         "samples": 6, "days": [{"date": DAY, "weight_kg": 76}],
     }
     assert health.day_detail(db, OWNER, UTC, DAY, 1)["total"] == 6
+
+
+def test_same_time_weight_correction_wins_in_both_views_without_replacing_scale(db):
+    first = _page(_series("weight_body_mass", _sample(1, 81)))
+    corrected = _page(_series("weight_body_mass", _sample(2, 79, DAY + "T17:30:00+09:30")))
+    history = health.DailyHistory()
+    health.ingest(db, OWNER, first)
+    assert history.read(db, OWNER, UTC)["days"][0]["weight_kg"] == 81
+    health.ingest(db, OWNER, corrected)
+    assert health.ingest(db, OWNER, first)["repeated_samples"] == 1
+    assert history.read(db, OWNER, UTC) == {"days": [{"date": DAY, "weight_kg": 79}], "samples": 2}
+    assert [row["weight_kg"] for row in health.merge_weights(db, OWNER, [])] == [79]
+    assert [row["value"] for row in health.day_detail(db, OWNER, UTC, DAY, 1)["items"]] == [79, 81]
+    scale = {"id": 19, "weight_kg": 80, "recorded_at": MORNING}
+    assert health.merge_weights(db, OWNER, [scale]) == [scale]
 
 
 def test_raw_pages_are_stable_and_owner_scoped(db):

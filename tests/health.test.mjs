@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
+    coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
 } from '../app/static/health.js';
 
 const history = [
@@ -11,6 +11,19 @@ const history = [
     {date: '2024-04-07', steps: 6400, heart_rate: 79.2, min_hr: 54, max_hr: 132},
     {date: '2024-04-08', steps: 25, weight_kg: 75.25},
 ];
+
+test('coverage includes zero counts, stored date ranges and separate workout IDs', () => {
+    const markup = coverageTable({series: [
+        {label: 'Steps', count: 0, first: null, last: null},
+        {label: 'Heart <rate>', count: 1234, first: '2024-01-15', last: '2026-09-30'},
+    ], samples: 1234, routes: 3, workout_ids: 5});
+    assert.match(markup, /Steps<\/td><td>0/);
+    assert.match(markup, /Heart &lt;rate&gt;/);
+    assert.match(markup, /1,234 health samples · 5 workout IDs · 3 GPS tracks/);
+    assert.match(markup, /15 Jan 2024/);
+    assert.match(markup, /30 Sept? 2026/);
+    assert.doesNotMatch(markup, /1970|undefined|Invalid Date/);
+});
 
 test('seven calendar days end at the selected day across the DST boundary', () => {
     const data = trend(history, 'steps', '2024-04-07', 7);

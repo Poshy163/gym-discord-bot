@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from math import isclose
 from uuid import UUID
 
 from . import apple_health, personal_routes
@@ -111,7 +112,17 @@ def _same_recording(a, b):
         and a["distance_m"] and b["distance_m"]
         and abs(a["distance_m"] - b["distance_m"]) <= 5.01
         and a["active_kcal"] and b["active_kcal"]
-        and abs(a["active_kcal"] - b["active_kcal"]) <= 0.1
+        # Ignore binary subtraction noise at the inclusive tenth-kcal boundary.
+        and round(abs(a["active_kcal"] - b["active_kcal"]), 9) <= 0.1
+    )
+
+
+def _conflicting_measurements(a, b):
+    # Only override a time match when both positive measurements differ by
+    # more than a factor of two and exceed the floors for short recordings.
+    return all(
+        a[key] and b[key] and not isclose(a[key], b[key], rel_tol=0.5, abs_tol=floor)
+        for key, floor in (("distance_m", 100), ("active_kcal", 10))
     )
 
 
@@ -169,6 +180,8 @@ def _existing(conn, row):
         if not row["end"] <= candidate["ended_at"] < row["next_end"]:
             if _same_recording(candidate, row):
                 rounded.append(candidate)
+            continue
+        if _conflicting_measurements(candidate, row):
             continue
         other = _activity_key(candidate["activity"])
         if other == sport:

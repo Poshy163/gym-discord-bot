@@ -96,6 +96,12 @@ iPhone sync**. Check the last test and upload there. Select a day and
 a metric in **Health** to see the trend and inspect original readings.
 **Import JSON** also accepts files from the same iPhone app.
 
+Open **Import coverage** to check the stored counts and earliest and latest
+record dates for each type. These counts span deliveries and exclude repeat
+IDs. They can differ from the phone log, which lists one sync at a time.
+Routes with a GPS length more than 10% above or below the reported distance
+show the difference for review. Both values remain unchanged.
+
 ### Nutrition
 
 Use **Log meal** for calories, protein or both. Save frequent foods with

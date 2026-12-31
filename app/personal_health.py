@@ -119,11 +119,12 @@ def merge_weights(db, uid, weights):
 
     The scale already uses a 30-minute session. Keep its rows and manual
     corrections authoritative, leaving every raw sample visible under Health.
+    Visit the last saved phone correction first when timestamps tie.
     """
     with db._conn() as conn:
         phone = conn.execute("""
             SELECT started, quantity, rowid FROM phone_health_sample
-            WHERE user_id=? AND kind='weight_body_mass' ORDER BY started
+            WHERE user_id=? AND kind='weight_body_mass' ORDER BY started, rowid DESC
         """, (uid,)).fetchall()
     if not phone:
         return weights
@@ -156,7 +157,8 @@ def _coverage(rows, *, sleep=False, bounds=None):
         start, end = r["started"], r["ended"]
         key = _priority(r["source"])
         if end is None or end == start:
-            instants[start][key] += r["quantity"]
+            if r["quantity"]:
+                instants[start][key] += r["quantity"]
             continue
         if sleep:
             key = (r["stage"] == "asleep", key, r["stage"])
@@ -173,12 +175,17 @@ def _coverage(rows, *, sleep=False, bounds=None):
                     steps = round((right - start) * rate) - round((left - start) * rate)
                     rate = steps / (right - left)
                 start, end = left, right
+            # Zero readings stay in raw history without masking other devices.
+            if not rate:
+                continue
         events.extend([(start, key, 1, rate), (end, key, -1, -rate)])
     for start, values in instants.items():
         events.append((start, min(values), 0, values[min(values)]))
     active, rates, totals = Counter(), Counter(), Counter()
     last = None
-    for stamp, key, change, rate in sorted(events, key=lambda e: (e[0], -e[2])):
+    # Intervals are [start, end). At a shared timestamp, process ends (-1)
+    # and starts (+1) before deciding whether an instant (0) is covered.
+    for stamp, key, change, rate in sorted(events, key=lambda e: (e[0], e[2] == 0, e[2])):
         if active and stamp != last:
             best = min(active)
             totals[best[-1] if sleep else "value"] += (stamp - last) * (
@@ -274,7 +281,7 @@ class DailyHistory:
             for day in dirty:
                 bounds = _bounds(day, tz)
                 with db._conn() as conn:
-                    rows = conn.execute("SELECT * " + _RANGE + " ORDER BY started",
+                    rows = conn.execute("SELECT * " + _RANGE + " ORDER BY started, rowid",
                                         (uid, *bounds)).fetchall()
                     # A spanning sample counts once, on the date of its start.
                     count = len(rows)

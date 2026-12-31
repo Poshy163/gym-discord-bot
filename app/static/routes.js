@@ -246,6 +246,7 @@ function renderViewer(track, apple) {
     const {area, line} = profilePaths(track);
     const {points, gaps, omitted} = track;
     const height = !!line;
+    const discrepancy = apple.distance_m > 0 && Math.abs(track.total - apple.distance_m) / apple.distance_m > .10;
     const changes = [
         gaps && `${gaps} recording gap${gaps === 1 ? '' : 's'} excluded`,
         omitted && `${omitted} isolated GPS spike${omitted === 1 ? '' : 's'} hidden`,
@@ -280,6 +281,7 @@ function renderViewer(track, apple) {
             <div><small>Est. ascent</small><strong>${elevation(track.ascent)}</strong></div>
             <div><small>Est. descent</small><strong>${elevation(track.descent)}</strong></div>
         </div>
+        ${discrepancy ? `<small class="route-caution">GPS is ${distance(Math.abs(track.total - apple.distance_m))} ${track.total < apple.distance_m ? 'shorter' : 'longer'} than the workout. ${points.length < 20 ? 'Only ' + points.length + ' GPS points were recorded.' : 'The recorded path may be incomplete or affected by drift.'}</small>` : ''}
         <div class="route-graph">
             <div class="row route-label"><h3>${height ? 'Elevation profile' : 'Route position'}</h3>
                 <small>${height ? elevation(track.low) + ' to ' + elevation(track.high) : 'No altitude data'}</small></div>
