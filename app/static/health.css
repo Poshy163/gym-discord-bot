@@ -52,6 +52,18 @@
 .health-bed-estimate {stroke:var(--amber);stroke-dasharray:7 2;opacity:.87}
 .health-page .is-estimate {color:var(--amber)}
 .health-bed-note {padding-top:12px;line-height:1.45}
+.health-bed-review label {display:flex;gap:8px;align-items:center;white-space:nowrap}
+.health-bed-review input {width:auto;min-height:40px}
+.health-bed-review th:first-child {position:sticky;left:0;background:var(--card)}
+.health-bed-review table :is(th,td):not(:first-child) {text-align:right}
+.health-bed-review tbody th {color:var(--text)}
+[data-bed-report] {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:14px}
+.bed-metrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;padding:16px;border-radius:12px;background:var(--soft)}
+.bed-metrics strong {display:block;margin-top:4px;font-size:1.1rem}
+.bed-rates {display:grid;gap:8px;padding:6px 0}
+.bed-rates>div {display:grid;align-items:center;grid-template-columns:105px minmax(0,1fr) 60px 115px;gap:8px;font-size:.9rem}
+.bed-rates progress {width:100%;height:12px;accent-color:var(--purple)}
+.bed-rates :is(b,small) {text-align:right}
 .health-plot {
     position:relative;margin:0 8px 29px 51px;
     height:clamp(152px,21vh,232px);color:var(--series);
@@ -104,6 +116,10 @@
     .health-spark {height:20px}
 }
 @media(max-width:600px) {
+    .bed-metrics {grid-template-columns:repeat(2,minmax(0,1fr));padding:12px}
+    .bed-metrics strong {font-size:1rem}
+    .bed-rates>div {grid-template-columns:99px minmax(0,1fr) 52px;row-gap:0}
+    .bed-rates small {grid-column:2/-1}
     .health-card .metric-title {display:flex;font-size:.86rem}
     .health-card .mark {display:flex;align-items:center;justify-content:center;width:26px;height:26px}
     .health-cards {gap:10px}

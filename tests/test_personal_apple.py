@@ -332,6 +332,23 @@ def test_routes_upgrade_without_losing_history_or_leaking_between_profiles(db):
     assert get_route(db, 99, _apple(db, 99)[0]["route_id"]) == [POINT, second]
 
 
+def test_route_retry_repairs_only_unreadable_payloads_and_preserves_the_url(db):
+    original = _page(_run(route=[POINT]))
+    assert import_phone(db, 42, original)["routes"] == 1
+    route_id = _apple(db)[0]["route_id"]
+    # A changed, equally detailed route cannot displace a healthy track.
+    other = _page(_run(route=[dict(POINT, lon=127)]))
+    assert import_phone(db, 42, other)["routes"] == 0
+    assert get_route(db, 42, route_id) == [POINT]
+    for damaged in (b"truncated", zlib.compress(b"[]")):
+        with db._conn() as conn:
+            conn.execute("UPDATE apple_health_route SET points_zlib=?", (damaged,))
+        assert get_route(db, 42, route_id) is None
+        assert import_phone(db, 42, original)["routes"] == 1
+        assert get_route(db, 42, route_id) == [POINT]
+        assert import_phone(db, 42, original)["routes"] == 0
+
+
 def test_reject_invalid_routes_without_partial_tracks(db):
     invalid = [
         None, [], {}, dict(POINT, lat=True), dict(POINT, lat=90.01), dict(POINT, lon=-180.1),

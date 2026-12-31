@@ -20,6 +20,11 @@ maximum and ends when the supervisor restarts. **Keep me signed in for
 30 days** survives restarts. Sign out on shared devices. Changing the
 dashboard password signs out all current sessions.
 
+The dashboard uses the direct connection address for login limits and
+audit logs. Five failed attempts trigger a 15-minute lockout. Clients
+behind the same reverse proxy share that limit. The dashboard ignores
+the `X-Forwarded-For` header.
+
 ## Where to go
 
 | Tab | What you can do |
@@ -142,6 +147,15 @@ Estimates are calculated locally when viewing history. They never create
 samples or change **Time asleep**. If a later upload includes an in-bed
 recording, the journal uses it on the next refresh. Apple explains the
 change in [its developer forum](https://developer.apple.com/forums/thread/766977).
+
+Open **Compare In bed estimates with recordings** under Sleep and set
+**Through** to include nights up to that date. The comparison hides
+the recorded value from the calculation and checks only nights with
+both readings. The median and mean gaps use absolute differences.
+The average estimate shows whether the estimate ran longer or shorter
+overall. The device table compares the same nights on both devices.
+An incomplete recording or a difference between devices can affect
+these figures. They measure agreement with saved readings.
 
 Open **Import coverage** to check the stored counts and earliest and latest
 record dates for each type. These counts span deliveries and exclude repeat

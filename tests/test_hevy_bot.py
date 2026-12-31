@@ -7,7 +7,7 @@ os.environ.setdefault("DB_PATH", ":memory:")
 os.environ.setdefault("DISCORD_TOKEN", "test-token-not-used")
 
 import asyncio  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import pytest  # noqa: E402
@@ -206,8 +206,9 @@ def test_admin_save_writes_through_settings_service(monkeypatch, tmp_path):
     """The command must produce a real, validated, history-tracked settings
     write — the same row the dashboard would create — then rebind in-process."""
     from unittest.mock import AsyncMock, MagicMock
-    from app.db import Database
+
     from app import secretbox
+    from app.db import Database
 
     database = Database(tmp_path / "gym.sqlite3")
     box = secretbox.SecretBox.open_at(tmp_path / "gym.sqlite3")
@@ -259,8 +260,9 @@ def test_admin_save_refuses_non_admins(monkeypatch):
 
 def test_admin_save_rejects_an_invalid_value(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock, MagicMock
-    from app.db import Database
+
     from app import secretbox
+    from app.db import Database
 
     database = Database(tmp_path / "gym.sqlite3")
     box = secretbox.SecretBox.open_at(tmp_path / "gym.sqlite3")
@@ -386,7 +388,7 @@ def test_stair_machine_shows_floors_with_its_template(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def _dt(*args):
-    return datetime(*args, tzinfo=timezone.utc)
+    return datetime(*args, tzinfo=UTC)
 
 
 def test_cursor_stays_put_on_a_capped_read():
@@ -576,7 +578,7 @@ def test_drain_seeds_the_cursor_with_zero_requests(events_env, monkeypatch):
     monkeypatch.setattr(hevy_client, "walk_workout_events", _boom)
     out = _run(bot_mod._hevy_drain_events(
         env.row(), "key", {}, "poshy",
-        datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 8, 20, 12, 0, tzinfo=UTC),
     ))
     assert out == {"replaced": 0, "retracted": 0, "notices": []}
     assert env.row()["events_since"] is not None
@@ -587,7 +589,7 @@ def test_drain_applies_oldest_first_and_advances_the_cursor(events_env,
     env = events_env
     env.seed("w1", [100.0])
     env.db.hevy_set_events_since(
-        7, datetime(2026, 8, 19, 0, 0, tzinfo=timezone.utc),
+        7, datetime(2026, 8, 19, 0, 0, tzinfo=UTC),
     )
     events = [   # newest-first, as the API delivers them
         {"type": "deleted", "id": "w1", "deleted_at": "2026-08-19T15:00:00Z"},
@@ -604,7 +606,7 @@ def test_drain_applies_oldest_first_and_advances_the_cursor(events_env,
     )
     out = _run(bot_mod._hevy_drain_events(
         env.row(), "key", {}, "poshy",
-        datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 8, 20, 12, 0, tzinfo=UTC),
     ))
     # Edit applied first (oldest), then the deletion — the end state is gone.
     assert out["replaced"] == 1 and out["retracted"] == 1
@@ -616,7 +618,7 @@ def test_drain_applies_oldest_first_and_advances_the_cursor(events_env,
 def test_drain_leaves_the_cursor_on_a_capped_read(events_env, monkeypatch):
     env = events_env
     env.db.hevy_set_events_since(
-        7, datetime(2026, 8, 19, 0, 0, tzinfo=timezone.utc),
+        7, datetime(2026, 8, 19, 0, 0, tzinfo=UTC),
     )
     before = env.row()["events_since"]
     monkeypatch.setattr(
@@ -628,9 +630,64 @@ def test_drain_leaves_the_cursor_on_a_capped_read(events_env, monkeypatch):
     )
     _run(bot_mod._hevy_drain_events(
         env.row(), "key", {}, "poshy",
-        datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 8, 20, 12, 0, tzinfo=UTC),
     ))
     assert env.row()["events_since"] == before
+
+
+@pytest.mark.parametrize("channel", [None, 99, 77])
+def test_list_refresh_does_not_mask_an_edit_or_publish_a_private_correction(
+    events_env, monkeypatch, channel,
+):
+    env = events_env
+    env.seed("w1", [80], stamp="2026-08-01T12:00:00Z")
+    env.db.hevy_set_events_since(7, datetime(2026, 8, 1, 13, tzinfo=UTC))
+    if channel:
+        env.db.hevy_record_post(7, kind="workout", status="sent", workout_id="w1",
+                                channel_id=channel, message_id=44)
+    monkeypatch.setattr(bot_mod, "HEVY_FEED_CHANNEL_ID", 77)
+    change = {
+        "id": "w1", "title": "Edited", "updated_at": "2026-08-02T13:00:00Z",
+        "start_time": "2026-08-01T11:00:00Z",
+        "exercises": [{"title": "Bench Press (Barbell)", "sets": [{"weight_kg": 90, "reps": 4}]}],
+    }
+    assert bot_mod._hevy_import_workout(7, 42, "Alex", change) is None
+    assert env.db.hevy_get_import(7, "w1")["updated_at"] == "2026-08-01T12:00:00Z"
+    events = [{"type": "updated", "workout": change}]
+    monkeypatch.setattr(hevy_client, "walk_workout_events", lambda *a, **k: (events, False))
+
+    def drain():
+        return _run(bot_mod._hevy_drain_events(env.row(), "key", {}, "Alex", datetime.now(UTC)))
+
+    out = drain()
+    assert out["replaced"] == 1 and bool(out["notices"]) == (channel == 77)
+    assert env.db.bests_for_equipment(7, ["bench press"]) == {"bench press": 90}
+    # A replay from the cursor's rounded-down second cannot roll back edits.
+    events[0]["workout"] = dict(change, updated_at="2026-08-01T14:00:00Z", exercises=[])
+    assert drain()["replaced"] == 0
+    assert env.db.bests_for_equipment(7, ["bench press"]) == {"bench press": 90}
+
+
+def test_failed_edit_preserves_cursor_and_later_events_for_retry(events_env, monkeypatch):
+    env = events_env
+    env.seed("w1", [80])
+    env.seed("w2", [95])
+    env.db.hevy_set_events_since(7, datetime(2026, 8, 1, 13, tzinfo=UTC))
+    before = env.row()["events_since"]
+    change = {"id": "w1", "updated_at": "2026-08-02T12:00:00Z"}  # incomplete
+    events = [{"type": "deleted", "id": "w2", "deleted_at": "2026-08-02T13:00:00Z"},
+              {"type": "updated", "workout": change}]
+    monkeypatch.setattr(hevy_client, "walk_workout_events", lambda *a, **k: (events, False))
+
+    def drain():
+        return _run(bot_mod._hevy_drain_events(env.row(), "key", {}, "Alex", datetime.now(UTC)))
+
+    assert drain()["replaced"] == 0 and env.row()["events_since"] == before
+    assert all(env.db.hevy_lift_provenance(7, wid)[2] == 1 for wid in ("w1", "w2"))
+    change["exercises"] = []
+    assert drain()["retracted"] == 1
+    assert env.row()["events_since"].startswith("2026-08-02T13:00:00")
+    assert not env.db.bests_for_equipment(7, ["bench press"])
 
 
 def test_drain_is_gated_by_the_config_switch(events_env, monkeypatch):
@@ -638,7 +695,7 @@ def test_drain_is_gated_by_the_config_switch(events_env, monkeypatch):
     monkeypatch.setattr(bot_mod, "HEVY_EDIT_SYNC", False, raising=False)
     out = _run(bot_mod._hevy_drain_events(
         env.row(), "key", {}, "poshy",
-        datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 8, 20, 12, 0, tzinfo=UTC),
     ))
     assert out == {"replaced": 0, "retracted": 0, "notices": []}
     assert env.row()["events_since"] is None   # not even seeded

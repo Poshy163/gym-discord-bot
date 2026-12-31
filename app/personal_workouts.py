@@ -14,21 +14,27 @@ def _time(value):
         return None
 
 
-def _sport(activity):
-    name = (activity or "").casefold().replace(" ", "")
+def _activity_key(activity):
+    # Shortcuts often add Indoor/Outdoor. Legacy XML uses HealthKit's
+    # long names while the exporter uses names from Fitness.
+    name = "".join(ch for ch in (activity or "").casefold() if ch.isalnum())
+    name = name.removeprefix("hkworkoutactivitytype").removeprefix("indoor").removeprefix("outdoor")
     return {
         "traditionalstrengthtraining": "strength", "functionalstrengthtraining": "strength",
         "weighttraining": "strength", "running": "run", "trailrun": "run",
         "walking": "walk", "cycling": "ride", "mountainbikeride": "ride",
         "hiking": "hike", "swimming": "swim", "rowing": "row",
+        "highintensityintervaltraining": "hiit", "strengthtraining": "strength",
+        "swimbikerun": "multisport", "skatingsports": "skating", "surfingsports": "surfing",
+        "wheelchairrunpace": "wheelchairrun", "wheelchairwalkpace": "wheelchairwalk",
     }.get(name, name)
 
 
 def _same_strava(apple, strava):
     # Generic Strava "Workout" is common for Apple Watch cardio. Require
     # compatible durations even when Strava has no more specific sport.
-    sport = _sport(strava.get("activity"))
-    if sport not in ("", "workout", "other", _sport(apple.get("activity"))):
+    sport = _activity_key(strava.get("activity"))
+    if sport not in ("", "workout", "other", _activity_key(apple.get("activity"))):
         return False
     a, b = apple.get("distance_m"), strava.get("distance_m")
     if a and b and abs(a - b) > max(25, a * .02):
@@ -71,7 +77,7 @@ def groups(data: dict) -> list[dict]:
     # workout. A simultaneous walk or run is not a lift.
     paired = _matches(apple, hevy, lambda a, h: (
         (a.get("source_name") or "").strip().casefold() == "hevy"
-        or _sport(a.get("activity")) == "strength"
+        or _activity_key(a.get("activity")) == "strength"
     ))
     for i, j in paired.items():
         rows[i]["hevy"] = j
@@ -82,7 +88,7 @@ def groups(data: dict) -> list[dict]:
     used_strava = {r["strava"] for r in rows if "strava" in r}
     # For a direct Hevy/Strava pair require a matching title or weight training.
     direct = _matches(hevy, strava, lambda h, s: (
-        _sport(s.get("activity")) == "strength"
+        _activity_key(s.get("activity")) == "strength"
         or (h.get("title") and h["title"] == s.get("title") and s["title"] != "Workout")
     ))
     for i in range(len(hevy)):

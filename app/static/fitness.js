@@ -215,7 +215,7 @@ function workoutRow({ref, start, name, source, details, apple, strava, cardio}) 
         </div>${log}</li>`;
 }
 
-function linkedWorkouts(panel, data) {
+export function linkedWorkouts(panel, data) {
     const all = workoutHistory(data);
     const sync = [['Hevy', data.hevy], ['Strava', data.strava]]
         .filter(([, account]) => account.last_synced_at)
@@ -268,8 +268,13 @@ function linkedWorkouts(panel, data) {
             if (source.value === 'matched' && Object.keys(w.ref).length < 2) return false;
             if (source.value === 'routes' && !w.apple?.has_route) return false;
             if (source.value in sourceLabels && !(source.value in w.ref)) return false;
-            return !query || [w.name, ...w.details, w.source, date(w.start), w.cardio?.activity]
-                .join(' ').toLowerCase().includes(query);
+            if (!query) return true;
+            // Index on first search, for this view only. Use the journal's
+            // calendar day for both the displayed date and ISO date searches.
+            w.searchText ??= [w.name, ...w.details, w.source, w.cardio?.activity, date(w.start),
+                Number.isFinite(Date.parse(w.start)) ? localInput(w.start).slice(0, 10) : '']
+                .join(' ').toLowerCase();
+            return w.searchText.includes(query);
         });
         const count = results.length;
         find('[data-total]').textContent = number(count) + (count === 1 ? ' workout' : ' workouts');
@@ -418,8 +423,9 @@ function targetForm(t, ratio) {
         </div><p class="muted">Leave weekend fields blank to use the daily targets all week.
         Clear a daily target to switch it off.</p>
         ${numeric('Protein per kg of bodyweight (g/kg)', 'grams_per_kg', ratio, 10, 0.01)}
-        <p class="muted">A ratio replaces both fixed protein targets and updates with each new
-        weigh-in. Clear it to use fixed targets.</p>`, submit('targets'));
+        <p class="muted">A ratio replaces both fixed protein targets. It uses your latest manual or
+        Home Assistant weigh-in. iPhone-only readings don’t update this target. Clear the ratio
+        to use fixed targets.</p>`, submit('targets'));
     const perKg = form.elements.grams_per_kg;
     perKg.oninput = () => {
         form.elements.protein_g.disabled = form.elements.weekend_protein_g.disabled = !!perKg.value;

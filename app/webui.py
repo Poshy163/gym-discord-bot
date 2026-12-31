@@ -252,8 +252,9 @@ def build_app(
             raise web.HTTPUnauthorized(text="login required")
 
     def _client_ip(request: web.Request) -> str:
-        peer = request.headers.get("X-Forwarded-For") or (request.remote or "?")
-        return peer.split(",")[0].strip()
+        # There is no trusted-proxy list. Use the connection peer for both
+        # throttling and audit logs, even if several clients share a proxy.
+        return request.remote or "?"
 
     def _actor(request: web.Request) -> str:
         return f"web:{_client_ip(request)}"
@@ -355,7 +356,7 @@ def build_app(
         if auth is not None:
             ok = auth.verify(supplied)
         else:
-            ok = bool(password) and hmac.compare_digest(supplied, password)
+            ok = bool(password) and hmac.compare_digest(supplied.encode(), password.encode())
         if ok:
             login_throttle.record_success(ip)
             token = sessions.create(remember=remember)
@@ -560,17 +561,21 @@ def build_app(
             raise web.HTTPConflict(text="Choose your personal profile first.")
         return uid
 
-    async def me(request: web.Request) -> web.Response:
-        uid = _owner()
-        if uid is None:
-            return web.json_response({"profiles": personal.candidates(db)})
-        data = personal.summary(db, uid, _display_tz())
-        data["scale"] = scale.status()
+    def _summary(uid, tz):
+        data = personal.summary(db, uid, tz)
         data["strava"] = personal_strava.status(db, uid)
         data["workout_groups"] = personal_workouts.groups(data)
         data["phone"] = personal_phone.status(db, uid)
+        return data
+
+    async def me(request: web.Request) -> web.Response:
+        uid = _owner()
+        if uid is None:
+            return web.json_response({"profiles": await asyncio.to_thread(personal.candidates, db)})
+        data = await asyncio.to_thread(_summary, uid, _display_tz())
+        data["scale"] = scale.status()
         data["worker"] = supervisor.status()["state"] if supervisor else "not_configured"
-        return web.json_response(data)
+        return web.Response(text=await asyncio.to_thread(json.dumps, data), content_type="application/json")
 
     async def log(request: web.Request) -> web.Response:
         body = await _json_body(request)
@@ -698,17 +703,7 @@ def build_app(
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
 
-    @web.middleware
-    async def security(request: web.Request, handler):
-        try:
-            if request.path.startswith("/api/"):
-                if request.app is app and request.match_info.route.name != "phone-ingest":
-                    _require(request)
-                if request.method == "POST" and request.content_type != "application/json":
-                    raise web.HTTPUnsupportedMediaType(text="Send JSON.")
-            resp = await handler(request)
-        except ValueError as exc:
-            resp = web.json_response({"error": str(exc)}, status=400)
+    def _private_headers(resp):
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -719,6 +714,22 @@ def build_app(
             "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
             "img-src 'self' https://tile.openstreetmap.org https://tiles.maps.eox.at",
         )
+
+    @web.middleware
+    async def security(request: web.Request, handler):
+        try:
+            if request.path.startswith("/api/"):
+                if request.app is app and request.match_info.route.name != "phone-ingest":
+                    _require(request)
+                if request.method == "POST" and request.content_type != "application/json":
+                    raise web.HTTPUnsupportedMediaType(text="Send JSON.")
+            resp = await handler(request)
+        except web.HTTPException as exc:
+            _private_headers(exc)
+            raise
+        except ValueError as exc:
+            resp = web.json_response({"error": str(exc)}, status=400)
+        _private_headers(resp)
         return resp
 
     app = web.Application(middlewares=[security])

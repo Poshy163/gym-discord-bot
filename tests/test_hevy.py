@@ -432,7 +432,9 @@ class _FakeRequests:
         self._responses = responses
         self.calls = []
 
-    def request(self, method, url, headers=None, params=None, json=None, timeout=None):
+    def request(self, method, url, headers=None, params=None, json=None, timeout=None,
+                allow_redirects=True):
+        assert not allow_redirects
         self.calls.append((method, url, json))
         key = (method, url.rsplit("/v1", 1)[-1])
         result = self._responses.get(key)
@@ -500,6 +502,37 @@ def test_auth_and_missing_map_to_typed_errors(monkeypatch):
     }))
     # 404 is "nothing recorded that day", not a failure.
     assert hevy_client.fetch_body_measurement("k", "2026-06-01") is None
+
+
+@pytest.mark.parametrize("status", [302, 500, None])
+def test_request_does_not_forward_keys_or_echo_provider_details(monkeypatch, status):
+    def respond(_):
+        if status is None:
+            raise _FakeRequests.RequestException("invalid header secret-value")
+        response = _FakeResponse(status)
+        response.text = "provider echoed secret-value"
+        return response
+
+    fake = _FakeRequests({("GET", "/workouts/count"): respond})
+    monkeypatch.setattr(hevy_client, "requests", fake)
+    with pytest.raises(hevy_client.HevyError) as error:
+        hevy_client.verify_key("secret-value")
+    assert len(fake.calls) == 1
+    assert "secret-value" not in str(error.value)
+
+
+def test_bad_200_responses_do_not_verify_links_or_mark_workouts_gone(monkeypatch):
+    fake = _FakeRequests({
+        ("GET", "/workouts/count"): _FakeResponse(200, {"error": "private"}),
+        ("GET", "/workouts"): _FakeResponse(200, {"workouts": [None]}),
+        ("GET", "/workouts/one"): _FakeResponse(200, {"id": "other"}),
+        ("GET", "/workouts/events"): _FakeResponse(200, {"events": {}}),
+    })
+    monkeypatch.setattr(hevy_client, "requests", fake)
+    for call, args in ((hevy_client.verify_key, ()), (hevy_client.fetch_workouts, ()),
+                       (hevy_client.fetch_workout, ("one",)), (hevy_client.walk_workout_events, ("since",))):
+        with pytest.raises(hevy_client.HevyError):
+            call("k", *args)
 
 
 def test_fetch_workout_count_reads_the_live_key_and_never_raises(monkeypatch):
@@ -571,7 +604,9 @@ class _RateLimitedThenOk:
         self.retry_after = retry_after
         self.calls = 0
 
-    def request(self, method, url, headers=None, params=None, json=None, timeout=None):
+    def request(self, method, url, headers=None, params=None, json=None, timeout=None,
+                allow_redirects=True):
+        assert not allow_redirects
         self.calls += 1
         if self.calls <= self.fails:
             resp = _FakeResponse(429)

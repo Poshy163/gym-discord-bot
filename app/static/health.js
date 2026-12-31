@@ -185,6 +185,104 @@ function heartAndBody(day) {
             <b>${esc(reading(key, day[key]))}</b></button>`).join('')}`;
 }
 
+// Use hundredths of a minute (the precision of the daily summary) so that
+// an exact 30-minute difference is never rounded outside the threshold.
+export function bedAgreement(days, reference = 'journal') {
+    const errors = [];
+    let shorter = 0, total = 0, baseline = 0;
+    for (const day of days) {
+        const pair = day.bed_comparison;
+        const recorded = reference === 'journal' ? day.in_bed : pair?.[reference];
+        if (!present(recorded) || !present(day.sleep_minutes) || !present(pair?.estimate)) continue;
+        const diff = Math.round(100 * (pair.estimate - recorded));
+        errors.push(Math.abs(diff));
+        total += diff;
+        shorter += recorded < day.sleep_minutes;
+        baseline += Math.abs(Math.round(100 * (day.sleep_minutes - recorded)));
+    }
+    const n = errors.length;
+    if (!n) return null;
+    errors.sort((a, b) => a - b);
+    const within = minutes => errors.filter(v => v <= 100 * minutes).length;
+    return {n, shorter, bias: total / n / 100, asleepOnly: baseline / 100 / n,
+        mean: errors.reduce((sum, v) => sum + v, 0) / n / 100,
+        median: (errors[Math.floor((n - 1) / 2)] + errors[Math.floor(n / 2)]) / 200,
+        p90: errors[Math.ceil(n * .9) - 1] / 100, within15: within(15),
+        within30: within(30), within60: within(60)};
+}
+
+export function comparisonMarkup(days, through) {
+    const pairs = days.filter(d => d.date <= through && present(d.in_bed) &&
+        present(d.bed_comparison?.estimate) && present(d.sleep_minutes));
+    const all = bedAgreement(pairs);
+    if (!all) return '<p class="muted">No dates have both sleep and an In bed recording in this period.</p>';
+    const mins = v => number(v, 1) + ' min';
+    const bias = v => Math.abs(v) < .05 ? 'Even' : mins(Math.abs(v)) + (v > 0 ? ' longer' : ' shorter');
+    const pct = (n, d) => number(n / d * 100, 1) + '%';
+    const years = new Map();
+    const both = [];
+    let watchCount = 0, sameAsSleep = 0;
+    for (const d of pairs) {
+        const year = d.date.slice(0, 4);
+        if (!years.has(year)) years.set(year, []);
+        years.get(year).push(d);
+        if (present(d.bed_comparison.watch)) {
+            watchCount++;
+            if (d.bed_comparison.watch === d.sleep_minutes) sameAsSleep++;
+            if (present(d.bed_comparison.phone)) both.push(d);
+        }
+    }
+    function row(name, s) {
+        return `<tr><th scope="row">${esc(name)}</th><td>${number(s.n)}</td><td>${mins(s.median)}</td>
+            <td>${mins(s.mean)}</td><td>${bias(s.bias)}</td><td>${pct(s.within30, s.n)}</td></tr>`;
+    }
+    const table = (title, rows) => `<div class="scroll"><table aria-label="${title}">
+        <thead><tr><th>${title}</th><th>Nights</th><th>Median gap</th><th>Mean gap</th>
+        <th>Average estimate</th><th>Within 30 min</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    const metric = (label, value) => `<div><small>${label}</small><strong>${value}</strong></div>`;
+    return `<small>${number(all.n)} matched ${all.n === 1 ? 'night' : 'nights'} · ${dayLabel(pairs[0].date)} – ${dayLabel(pairs.at(-1).date)}</small>
+        <div class="bed-metrics">
+            ${metric('Median gap', mins(all.median))}
+            ${metric('Mean gap', mins(all.mean))}
+            ${metric('90% within', mins(all.p90))}
+            ${metric('Average estimate', bias(all.bias))}
+        </div>
+        <div class="bed-rates">${[15, 30, 60].map(m => {
+            const n = all['within' + m];
+            return `<div><span>Within ${m} min</span><progress aria-label="Within ${m} minutes" max="${all.n}" value="${n}"></progress>
+                <b>${pct(n, all.n)}</b><small>${number(n)} of ${number(all.n)}</small></div>`;
+        }).join('')}</div>
+        <small>Each estimate uses sleep and recorded awake intervals with the original In bed value held out.
+        Gaps measure the difference in either direction. Using time asleep alone gives a mean gap of ${mins(all.asleepOnly)}.</small>
+        ${all.shorter ? `<small>On ${number(all.shorter)} ${all.shorter === 1 ? 'night' : 'nights'}, recorded time in bed was shorter than time asleep. The recording itself can be incomplete.</small>` : ''}
+        ${table('Year', Array.from(years, ([year, group]) => row(year, bedAgreement(group))).reverse().join(''))}
+        ${both.length ? `<h3>Same nights, different devices</h3>
+            <small>The journal counts overlapping recordings once. This comparison uses only nights with both devices, checking the same estimate against each one.</small>
+            ${table('Recording', row('Apple Watch', bedAgreement(both, 'watch')) + row('iPhone', bedAgreement(both, 'phone')))}` : ''}
+        ${sameAsSleep ? `<small>On ${number(sameAsSleep)} of ${number(watchCount)} matched Watch ${watchCount === 1 ? 'night' : 'nights'}, recorded time in bed exactly equalled time asleep. A close match can reflect the same underlying sleep data.</small>` : ''}`;
+}
+
+function setupComparison(panel, days) {
+    const paired = days.filter(d => d.bed_comparison);
+    if (!paired.length) return;
+    panel.hidden = false;
+    const end = panel.querySelector('input');
+    const report = panel.querySelector('[data-bed-report]');
+    end.min = paired[0].date;
+    end.max = end.value = paired.at(-1).date;
+    const draw = () => {
+        if (!panel.open) return;
+        if (!end.value) end.value = end.max;
+        if (!end.validity.valid) {
+            report.textContent = 'Choose a date between ' + dayLabel(end.min) + ' and ' + dayLabel(end.max) + '.';
+            return;
+        }
+        report.innerHTML = comparisonMarkup(paired, end.value);
+    };
+    end.onchange = panel.ontoggle = draw;
+    panel.querySelector('button').onclick = () => { end.value = end.max; draw(); };
+}
+
 export function sleepPanel(day) {
     const total = stages.reduce((sum, key) => sum + (day[key] ?? 0), 0);
     const ranges = [...stages, 'awake'];
@@ -364,12 +462,19 @@ export async function renderHealth(view, data) {
             <section class="panel health-vitals"></section>
         </div>
         <section class="panel health-sleep"></section>
+        <details class="panel health-bed-review" hidden>
+            <summary>Compare In bed estimates with recordings</summary>
+            <div class="actions"><label>Through <input type="date" aria-label="Compare through"></label>
+                <button type="button">All matched dates</button></div>
+            <div data-bed-report aria-live="polite"></div>
+        </details>
         <details class="panel health-samples"><summary></summary>
             <p class="muted">All original readings are shown here. Daily summaries count exact repeats from one source once. For overlapping steps, exercise and active energy, the daily total favours Apple Watch, then iPhone, then other sources. Heart rate uses the sample average. Weight uses the last reading.</p>
             <div data-rows></div></details>
         <section class="panel health-history"></section>`;
     const find = selector => root.querySelector(selector);
-    const date = find('input[type=date]'), select = find('select'), details = find('details');
+    const date = find('.health-nav input'), select = find('select'), details = find('.health-samples');
+    setupComparison(find('.health-bed-review'), days);
     const load = sampleLoader(find('[data-rows]'));
     const pageSize = 10;
     const history = days.slice().reverse();
@@ -416,7 +521,7 @@ export async function renderHealth(view, data) {
         find('.health-vitals').innerHTML = heartAndBody(day);
         find('.health-sleep').innerHTML = sleepPanel(day);
         details.hidden = !byDate.has(key);
-        find('summary').textContent = 'View original samples · ' + dayLabel(key);
+        details.querySelector('summary').textContent = 'View original samples · ' + dayLabel(key);
         if (details.open && !details.hidden) load(key);
         for (const btn of root.querySelectorAll('[data-metric]')) btn.onclick = () => {
             metric = btn.dataset.metric;

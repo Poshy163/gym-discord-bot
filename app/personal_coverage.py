@@ -8,7 +8,6 @@ from .personal_health import METRICS, SLEEP
 
 def inventory(db, uid, tz):
     with db._read_snapshot() as conn:
-        end = conn.execute("SELECT coalesce(max(rowid), 0) FROM phone_health_sample").fetchone()[0]
         linked, identities, tracks, earliest, latest = conn.execute("""
             SELECT count(DISTINCT p.workout_id), count(*), count(DISTINCT r.route_id),
                    min(w.started_at), max(w.started_at)
@@ -18,14 +17,23 @@ def inventory(db, uid, tz):
         """, (uid,)).fetchone()
 
         totals = {}
-        for start in range(0, end, 20000):
+        start = -(2**63)
+        while start < 2**63:
             # Use bounded rowid ranges instead of following random UUIDs
-            # through the unique sample index to look up every timestamp.
+            # through the unique sample index. Seek past deleted ranges.
+            first_row = conn.execute("""
+                SELECT rowid FROM phone_health_sample NOT INDEXED
+                WHERE rowid>=? AND user_id=? ORDER BY rowid LIMIT 1
+            """, (start, uid)).fetchone()
+            if not first_row:
+                break
+            end = min(first_row[0] + 19_999, 2**63 - 1)
             rows = conn.execute("""
                 SELECT kind, count(*), min(started), max(started)
                 FROM phone_health_sample NOT INDEXED
-                WHERE rowid>? AND rowid<=? AND user_id=? GROUP BY kind
-            """, (start, min(start + 20000, end), uid)).fetchall()
+                WHERE rowid BETWEEN ? AND ? AND user_id=? GROUP BY kind
+            """, (first_row[0], end, uid)).fetchall()
+            start = end + 1
             for kind, count, first, last in rows:
                 n, lo, hi = totals.get(kind, (0, first, last))
                 totals[kind] = n + count, min(lo, first), max(hi, last)

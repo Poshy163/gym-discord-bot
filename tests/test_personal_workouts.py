@@ -52,6 +52,16 @@ def test_match_paused_activity_by_elapsed_time_and_reject_conflicts():
     assert len(_check(apple=[run], strava=[dict(STRAVA, duration_s=540)])) == 2
 
 
+def test_legacy_healthkit_and_shortcut_sport_names_group_consistently():
+    for name in ("HKWorkoutActivityTypeRunning", "Outdoor Run", "Indoor Running"):
+        watch = dict(WATCH, activity=name)
+        run = dict(STRAVA, activity="Run")
+        assert _check(apple=[watch], strava=[run]) == [{"apple": 0, "strava": 0}]
+        assert len(_check(apple=[watch], strava=[dict(run, activity="Walk")], hevy=[HEVY])) == 3
+    weights = dict(WATCH, activity="Strength Training")
+    assert _check(apple=[weights], hevy=[HEVY]) == [{"apple": 0, "hevy": 0}]
+
+
 def test_same_start_different_durations_and_ambiguous_matches():
     shorter = dict(WATCH, ended_at="2025-04-01T08:00:10Z", duration_s=10)
     assert _check(apple=[shorter, WATCH], strava=[STRAVA]) == [

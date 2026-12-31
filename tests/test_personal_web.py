@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from app import personal, webui
 from app.db import Database
 from app.parser import Lift
 from app.secretbox import SecretBox
-from app.settings_service import SettingsService
+from app.settings_service import DbAuth, SettingsService
 
 OWNER = 998877665544332211
 OTHER = 887766554433221100
@@ -59,6 +60,75 @@ async def _log(client, action, *, expected=200, **data):
 
 def _points(data, metric):
     return next(row["points"] for row in data["metrics"] if row["key"] == metric)
+
+
+def test_private_headers_also_cover_redirects_errors_and_unavailable_tracks(db):
+    async def run():
+        async with _client(db, login=False) as client:
+            for request, status in [
+                (lambda: client.get("/api/me"), 401),
+                (lambda: client.post("/login", data={"password": "test"}, allow_redirects=False), 302),
+                (lambda: client.get("/api/apple/routes/" + "f" * 32), 404),
+            ]:
+                response = await request()
+                assert response.status == status
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.headers["Referrer-Policy"] == "no-referrer"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("environment", [True, False])
+def test_login_compares_unicode_passwords_as_utf8(db, environment):
+    async def run():
+        password = "journal-password-π"
+        auth = DbAuth(db, {"WEBUI_PASSWORD": password}) if environment else None
+        app = webui.build_app(db=db, password="" if environment else password, auth=auth)
+        async with TestClient(TestServer(app)) as client:
+            wrong = await client.post("/login", data={"password": "journal-password-λ"})
+            assert wrong.status == 401
+            right = await client.post("/login", data={"password": password}, allow_redirects=False)
+            assert right.status == 302
+
+    asyncio.run(run())
+
+
+def test_login_throttle_uses_the_peer_independently_of_forwarded_headers(db):
+    async def run():
+        async with _client(db, login=False) as client:
+            for i in range(webui.LOGIN_MAX_FAILS):
+                response = await client.post("/login", data={"password": "wrong"},
+                                             headers={"X-Forwarded-For": f"192.0.2.{i + 1}"})
+                assert response.status == 401
+            response = await client.post("/login", data={"password": "test"})
+            assert response.status == 429 and response.headers["Retry-After"]
+
+    asyncio.run(run())
+
+
+def test_dashboard_assembles_history_off_the_event_loop(db, monkeypatch):
+    threads = {}
+
+    def track(module, method):
+        original = getattr(module, method)
+
+        def record(*args, **kwargs):
+            threads[method] = threading.get_ident()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, method, record)
+
+    track(personal, "summary")
+    track(webui.personal_strava, "status")
+    track(webui.personal_workouts, "groups")
+
+    async def run():
+        async with _client(db) as client:
+            assert (await _me(client))["workout_groups"] == []
+            assert set(threads) == {"summary", "status", "groups"}
+            assert threading.get_ident() not in threads.values()
+
+    asyncio.run(run())
 
 
 def test_legacy_lifts_are_counted_only_at_a_unique_hevy_start_without_relinking(db):

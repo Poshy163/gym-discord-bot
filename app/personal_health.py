@@ -229,6 +229,38 @@ def _awake_between_sleep(spans):
     return included / 60
 
 
+def _sleep_summary(rows):
+    """Keep the estimator independent of any recorded in-bed samples.
+
+    On paired dates return the held-out prediction separately. The regular
+    chart still uses the recorded union, even if one source looks incomplete.
+    """
+    bed = [r for r in rows if r["stage"] == "in_bed"]
+    stages = [r for r in rows if r["stage"] != "in_bed"]
+    spans = []
+    totals = _coverage(stages, sleep=True, sleep_spans=spans)
+    result = {key: round(value, 2) for key, value in totals.items()}
+    if bed:
+        result["in_bed"] = round(_coverage(bed, sleep=True)["in_bed"], 2)
+    asleep = ("core", "deep", "rem", "asleep")
+    if not any(k in result for k in asleep):
+        return result
+    result["sleep_minutes"] = round(sum(result.get(k, 0) for k in asleep), 2)
+    estimate = round(result["sleep_minutes"] + _awake_between_sleep(spans), 2)
+    if not bed:
+        result["estimated_in_bed"] = estimate
+        return result
+
+    # Group by device family only. Never include identifiers in the summary.
+    comparison = {"estimate": estimate}
+    for priority, label in enumerate(("watch", "phone")):
+        device = [r for r in bed if _priority(r["source"])[0] == priority]
+        if device:
+            comparison[label] = round(_coverage(device, sleep=True)["in_bed"], 2)
+    result["bed_comparison"] = comparison
+    return result
+
+
 def _daily(day, samples, bounds):
     grouped = defaultdict(list)
     for row in samples:
@@ -236,17 +268,7 @@ def _daily(day, samples, bounds):
     result = {"date": day.isoformat()}
     for kind, rows in grouped.items():
         if kind == SLEEP:
-            spans = []
-            for bed in (True, False):
-                selected = [r for r in rows if (r["stage"] == "in_bed") == bed]
-                totals = _coverage(selected, sleep=True, sleep_spans=None if bed else spans)
-                result.update({key: round(value, 2) for key, value in totals.items()})
-            if any(k in result for k in ("core", "deep", "rem", "asleep")):
-                result["sleep_minutes"] = round(sum(result.get(k, 0) for k in
-                                                    ("core", "deep", "rem", "asleep")), 2)
-                if "in_bed" not in result:
-                    result["estimated_in_bed"] = round(
-                        result["sleep_minutes"] + _awake_between_sleep(spans), 2)
+            result.update(_sleep_summary(rows))
             continue
         field = METRICS[kind][2]
         if kind == "weight_body_mass":
@@ -278,49 +300,88 @@ _RANGE = "FROM phone_health_sample WHERE user_id=? AND anchor>=? AND anchor<?"
 class DailyHistory:
     """Cache just daily aggregates, updating affected dates as phone batches arrive."""
 
+    _SELECT = "SELECT anchor, ended, kind, started, quantity, stage, source "
+
     def __init__(self):
         self.lock = threading.Lock()
         self.key = None
 
+    @staticmethod
+    def _following(day, tz, end):
+        """Other local dates covered by a half-open cumulative interval."""
+        last = datetime.fromtimestamp(end, tz).date()
+        while day < last:
+            day += timedelta(days=1)
+            start, stop = _bounds(day, tz)
+            if start >= end:
+                break
+            if start < stop:
+                yield day
+
+    def _load(self, conn, uid, tz):
+        # The (user_id, anchor) index includes rowid as its tie-breaker.
+        # Stream one local date at a time, retaining only spans still in use.
+        stream = conn.execute(self._SELECT + """
+            FROM phone_health_sample WHERE user_id=? ORDER BY anchor, rowid
+        """, (uid,))
+        days, carry_from = {}, {}
+        pending = defaultdict(list)
+        row = next(stream, None)
+        while row is not None or pending:
+            day = datetime.fromtimestamp(row["anchor"], tz).date() if row is not None else date.max
+            if pending:
+                day = min(day, min(pending))
+            bounds = _bounds(day, tz)
+            rows = []
+            while row is not None and row["anchor"] < bounds[1]:
+                rows.append(row)
+                end = row["ended"]
+                if end is not None and end > bounds[1] and row["kind"] in ADDITIVE:
+                    for later in self._following(day, tz, end):
+                        pending[later].append(row)
+                        carry_from.setdefault(later, row["anchor"])
+                row = next(stream, None)
+            count = len(rows)
+            rows.extend(pending.pop(day, ()))
+            days[day] = _daily(day, rows, bounds), count
+        return days, carry_from
+
+    def _update(self, conn, uid, tz):
+        # Appended samples can affect old dates as well as the newest one.
+        dirty = set()
+        changes = conn.execute("""
+            SELECT anchor, kind, ended FROM phone_health_sample NOT INDEXED
+            WHERE rowid>? AND user_id=?
+        """, (self.latest, uid))
+        for anchor, kind, end in changes:
+            day = datetime.fromtimestamp(anchor, tz).date()
+            dirty.add(day)
+            if kind in ADDITIVE and end is not None:
+                for later in self._following(day, tz, end):
+                    self.carry_from[later] = min(anchor, self.carry_from.get(later, anchor))
+                    dirty.add(later)
+        for day in sorted(dirty):
+            bounds = _bounds(day, tz)
+            rows = conn.execute(self._SELECT + _RANGE + " ORDER BY anchor, rowid",
+                                (uid, *bounds)).fetchall()
+            count = len(rows)
+            if day in self.carry_from:
+                previous = conn.execute(self._SELECT + _RANGE + " AND ended>? ORDER BY anchor, rowid",
+                                        (uid, self.carry_from[day], bounds[0], bounds[0]))
+                rows.extend(r for r in previous if r["kind"] in ADDITIVE)
+            self.days[day] = _daily(day, rows, bounds), count
+
     def read(self, db, uid, tz):
         with self.lock, db._read_snapshot() as conn:
-            if self.key != (uid, str(tz)):
-                self.key, self.days, self.latest = (uid, str(tz)), {}, 0
-                self.carry_from = {}
-            dirty = set()
-            cursor = self.latest
-            # A rowid range scans only new samples. The user/time index can
-            # otherwise cause a full sort of millions of rows on every page.
-            changes = conn.execute("""
-                SELECT rowid, anchor, kind, ended FROM phone_health_sample NOT INDEXED
-                WHERE rowid>? AND user_id=? ORDER BY rowid
-            """, (cursor, uid))
-            for cursor, anchor, kind, end in changes:
-                day = datetime.fromtimestamp(anchor, tz).date()
-                dirty.add(day)
-                if kind not in ADDITIVE or end is None:
-                    continue
-                # Store one lower bound per affected date, never raw samples.
-                # A later Watch reading may change the phone's contribution.
-                last = datetime.fromtimestamp(end, tz).date()
-                while day < last:
-                    day += timedelta(days=1)
-                    if _bounds(day, tz)[0] >= end:
-                        break
-                    self.carry_from[day] = min(anchor, self.carry_from.get(day, anchor))
-                    dirty.add(day)
-            for day in sorted(dirty):
-                bounds = _bounds(day, tz)
-                rows = conn.execute("SELECT * " + _RANGE + " ORDER BY started, rowid",
-                                    (uid, *bounds)).fetchall()
-                # A spanning sample counts once, on the date of its start.
-                count = len(rows)
-                if day in self.carry_from:
-                    previous = conn.execute("SELECT * " + _RANGE + " AND ended>?",
-                                            (uid, self.carry_from[day], bounds[0], bounds[0]))
-                    rows.extend(r for r in previous if r["kind"] in ADDITIVE)
-                self.days[day] = _daily(day, rows, bounds), count
-            self.latest = cursor
+            key = uid, str(tz)
+            # SQLite can seek directly to the last rowid in this snapshot.
+            # The ledger is append-only, so unchanged reads need no scan.
+            latest = conn.execute("SELECT coalesce(max(rowid), 0) FROM phone_health_sample").fetchone()[0]
+            if self.key != key or not self.days or latest < self.latest:
+                self.days, self.carry_from = self._load(conn, uid, tz)
+            elif latest > self.latest:
+                self._update(conn, uid, tz)
+            self.key, self.latest = key, latest
             return {"days": [self.days[d][0] for d in sorted(self.days)],
                     "samples": sum(n for _, n in self.days.values())}
 

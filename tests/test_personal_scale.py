@@ -190,6 +190,39 @@ def test_restarted_ha_debounce_and_sensor_glitches(scale):
     assert len(scale.db.bodyweight_history(0, UID)) == 2
 
 
+def test_recorder_backfill_checks_live_replay_against_the_last_saved_reading(scale):
+    first = _state(weight=75, days=3)
+    ha.fetch_states.return_value = [first]
+    assert asyncio.run(scale.link(URL, TOKEN))["new"] == 1
+    middle, live = _state(weight=76, days=2), _state(weight=75, days=1)
+    ha.fetch_states.return_value = [live]
+    ha.fetch_history.return_value = [[first, middle, live]]
+    assert asyncio.run(scale.sync(7))["new"] == 2
+    assert [r["weight_kg"] for r in scale.db.bodyweight_history(0, UID)] == [75, 76, 75]
+    assert scale.db.ha_get(UID)["last_weight_kg"] == 75
+    assert asyncio.run(scale.sync(7))["new"] == 0
+
+
+def test_first_recorder_backfill_ignores_an_unchanged_live_restart(scale):
+    prior, restart = _state(weight=75, days=1), _state(weight=75)
+    ha.fetch_history.return_value = [[prior, restart]]
+    ha.fetch_states.return_value = [restart, _state("sensor.owner_body_fat", 23, unit="%")]
+    assert asyncio.run(scale.link(URL, TOKEN))["new"] == 1
+    assert scale.db.get_latest_bodyweight(0, UID)["recorded_at"] == prior["last_changed"]
+    assert scale.db.latest_body_metrics(UID)["body_fat_pct"]["recorded_at"] == prior["last_changed"]
+    assert asyncio.run(scale.sync(7))["new"] == 0
+
+
+def test_partial_recorder_history_cannot_hide_a_newer_known_change(scale):
+    ha.fetch_states.return_value = [_state(weight=76, days=2)]
+    assert asyncio.run(scale.link(URL, TOKEN))["new"] == 1
+    live = _state(weight=75)
+    ha.fetch_states.return_value = [live, _state("sensor.owner_body_fat", 23, unit="%")]
+    ha.fetch_history.return_value = [[_state(weight=75, days=3)]]
+    assert asyncio.run(scale.sync(7))["new"] == 2
+    assert scale.db.latest_body_metrics(UID)["body_fat_pct"]["recorded_at"] == live["last_changed"]
+
+
 def test_poll_and_manual_import_share_one_lock_and_stop_cleanly(scale):
     async def run():
         ha.fetch_states.return_value = [_state(days=1)]

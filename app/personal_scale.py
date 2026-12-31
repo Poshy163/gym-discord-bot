@@ -123,9 +123,16 @@ async def _readings(conn, mine: dict, account, days: int, backfill: bool, explic
                 if when >= cutoff and (not live or key != live["key"]):
                     pending.append({"measured_at": when, "weight_kg": kg, "key": key})
     if live:
-        guard = account["last_weight_kg"]
-        live["metrics_only"] = guard is not None and abs(live["weight_kg"] - guard) < 0.005
-        pending.append(live)
+        last_at = ha.parse_ha_time(account["last_reading_at"])
+        if (pending and pending[-1]["measured_at"] < live["measured_at"]
+                and (not last_at or last_at <= pending[-1]["measured_at"])
+                and abs(pending[-1]["weight_kg"] - live["weight_kg"]) < 0.005):
+            # The recorder collapses restored states to the original time.
+            # Keep the composition on that measurement, not the restart.
+            pending[-1] = ha.merge_live_metrics(pending[-1], live["metrics"])
+        else:
+            live["check_replay"] = True
+            pending.append(live)
     pending.sort(key=lambda item: item["measured_at"])
     return pending, history_failed
 
@@ -144,6 +151,11 @@ def _store(db: Database, uid: int, entries: list[dict], limit: float) -> tuple[i
         # ha.build_reading returns the Unix epoch when no timestamp is available.
         if not key or when > now or when <= datetime.fromtimestamp(0, timezone.utc):
             continue
+        if entry.get("check_replay"):
+            # Earlier recorder entries in this batch may have changed the
+            # last saved weight. Compare only after those writes succeeded.
+            guard = db.ha_get(uid)["last_weight_kg"]
+            entry["metrics_only"] = guard is not None and abs(kg - guard) < 0.005
         # An explicit, wider history window can fill gaps from before the first
         # poll. Respect earlier timestamp-based imports even after a source change.
         already_seen = key.startswith("id:") and db.ha_reading_imported(uid, ha.reading_key(when))

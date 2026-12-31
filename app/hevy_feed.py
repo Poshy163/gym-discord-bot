@@ -18,7 +18,7 @@ def sync_issue(db, uid, code):
         LOG.warning("Could not save Hevy sync status (%s).", type(exc).__name__)
 
 
-async def deliver(db, channel, uid, kind, embed, workout_id=None):
+async def deliver(db, channel, uid, kind, embed, workout_id=None) -> bool:
     """Never retry a successful send just because local bookkeeping failed."""
     try:
         message = await channel.send(embed=embed)
@@ -36,6 +36,7 @@ async def deliver(db, channel, uid, kind, embed, workout_id=None):
         )
     except Exception as exc:  # noqa: BLE001 - do not replay a successful send
         LOG.warning("Could not save Hevy post status (%s).", type(exc).__name__)
+    return message is not None
 
 
 def _index(db, guild_id):
@@ -114,7 +115,10 @@ async def recover_recent(db, channel, bot_id):
         return 0
     added = 0
     async for message in channel.history(limit=100):
-        if message.author.id != bot_id or message.webhook_id or len(message.embeds) != 1:
+        # Slash-command responses can use the identical workout embed. They
+        # are not evidence that a workout was published by the feed worker.
+        if (message.author.id != bot_id or message.webhook_id or len(message.embeds) != 1
+                or getattr(message, "interaction_metadata", None)):
             continue
         match = _match(message.embeds[0], accounts, by_time, message.created_at)
         if match:

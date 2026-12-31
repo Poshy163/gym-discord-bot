@@ -212,3 +212,132 @@ def test_local_recording_failure_does_not_resend_or_log_details(db, channel, mon
     hevy_feed.sync_issue(db, USER, "fetch")
     channel.send.assert_awaited_once_with(embed=embed)
     assert "private" not in caplog.text
+
+
+def interaction(channel, uid=USER):
+    return SimpleNamespace(
+        channel=channel, channel_id=channel.id, guild_id=GUILD,
+        user=SimpleNamespace(id=uid, display_name="Alex"),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_link_changed_while_workouts_in_flight(db, worker, channel, replace):
+    def fetch(*args, **kwargs):
+        db.hevy_unlink(USER)
+        if replace:
+            db.hevy_link(USER, GUILD, "new-key")
+        return [WORKOUT]
+
+    hevy_client.fetch_recent_workouts.side_effect = fetch
+    result = asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))
+    assert result["error"] == "link_changed"
+    assert not db.hevy_workout_imported(USER, "one") and not receipts(db)
+    channel.send.assert_not_called()
+    if replace:
+        assert db.hevy_get(USER)["last_synced_at"] is None
+
+
+def test_feed_disabled_while_post_details_are_loading(db, worker, channel, monkeypatch):
+    db.hevy_mark_synced(USER)
+    db.hevy_mark_backfilled(USER)
+
+    async def disable_feed(*_):
+        monkeypatch.setattr(worker, "HEVY_FEED_CHANNEL_ID", None)
+        return {}
+
+    monkeypatch.setattr(worker, "_hevy_routines", disable_feed)
+    result = asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))
+    assert result["new"] == 1 and not receipts(db)
+    channel.send.assert_not_called()
+
+
+def test_manual_sync_reports_unreadable_key_and_failed_post(worker, channel):
+    ctx = interaction(channel)
+    hevy_client.decrypt_key.side_effect = hevy_client.HevyUnavailable("private")
+    asyncio.run(worker.hevy_sync_cmd.callback(ctx))
+    reply = ctx.followup.send.await_args.args[0]
+    assert "/hevy link" in reply and "private" not in reply
+    assert ctx.response.defer.await_args.kwargs["ephemeral"]
+    hevy_client.decrypt_key.side_effect = None
+    channel.send.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "private")
+    asyncio.run(worker.hevy_sync_cmd.callback(ctx))
+    reply = ctx.followup.send.await_args.args[0]
+    assert "could not be posted" in reply and "private" not in reply
+
+
+def test_failed_lift_insert_rolls_back_claim_and_retries_without_duplicates(db, worker, channel):
+    workout = dict(WORKOUT, exercises=[{
+        "title": "Bench Press", "sets": [{"weight_kg": 60}, {"weight_kg": 80}],
+    }])
+    hevy_client.fetch_recent_workouts.return_value = [workout]
+    db.audit_live = True
+    with db._conn() as conn:
+        conn.execute("""
+            CREATE TRIGGER simulate_failure BEFORE INSERT ON lifts WHEN new.weight_kg = 80
+            BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END
+        """)
+    result = asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))
+    assert result["error"] == "storage" and result["new"] == 0
+    assert db.hevy_get(USER)["last_synced_at"] is None
+    assert not db.hevy_workout_imported(USER, "one") and not db.hevy_lift_provenance(USER, "one")[2]
+    channel.send.assert_not_called()
+    with db._conn() as conn:
+        conn.execute("DROP TRIGGER simulate_failure")
+    assert asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))["new"] == 1
+    assert db.hevy_lift_provenance(USER, "one")[2] == 2
+    db.hevy_unlink(USER)
+    link(db)
+    db.hevy_set_profile(USER, "Alex", PROFILE)
+    assert asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))["new"] == 0
+    assert db.hevy_lift_provenance(USER, "one")[2] == db.hevy_get_import(USER, "one")["lifts_linked"] == 2
+    channel.send.assert_awaited_once()
+
+
+def test_member_recent_uses_only_original_card_in_its_own_feed(db, worker, channel):
+    target = SimpleNamespace(id=USER, display_name="Alex")
+    imported(db)
+    ctx = interaction(channel, USER + 1)
+    channel.fetch_message = AsyncMock(return_value=message(workout_embed(worker)))
+    recent = worker.hevy_recent_cmd.callback
+    asyncio.run(recent(ctx, target))
+    channel.fetch_message.assert_not_called()
+    db.hevy_record_post(USER, kind="workout", status="sent", workout_id="one",
+                        channel_id=CHANNEL, message_id=101)
+    ctx.channel_id = CHANNEL + 1
+    asyncio.run(recent(ctx, target))
+    channel.fetch_message.assert_not_called()
+    ctx.channel_id = CHANNEL
+    asyncio.run(recent(ctx, target))
+    hevy_client.decrypt_key.assert_not_called()
+    hevy_client.fetch_workouts.assert_not_called()
+    channel.fetch_message.assert_awaited_once_with(101)
+    assert ctx.followup.send.await_args.kwargs["embed"] is channel.fetch_message.return_value.embeds[0]
+    db.hevy_retract_workout(USER, "one")
+    asyncio.run(recent(ctx, target))
+    channel.fetch_message.assert_awaited_once()
+    # The user can still explicitly request their own latest workout.
+    own = interaction(channel)
+    asyncio.run(recent(own))
+    hevy_client.fetch_workouts.assert_called_once()
+    assert own.followup.send.await_args.kwargs["embed"].title == "Session"
+
+
+def test_routines_exclude_deleted_and_private_titles_when_viewed_by_others(db, worker, channel):
+    for i, title in enumerate(("Public", "Private", "Removed")):
+        db.hevy_mark_workout(USER, str(i))
+        db.hevy_record_shape(USER, str(i), "r", title, (START + timedelta(hours=i)).isoformat(), None)
+    for i in (0, 2):
+        db.hevy_record_post(USER, kind="workout", status="sent", workout_id=str(i),
+                            channel_id=CHANNEL, message_id=101 + i)
+    db.hevy_retract_workout(USER, "2")
+    assert db.hevy_imported_count(USER) == 2
+    own, = db.hevy_routine_usage(USER)
+    assert own["sessions"] == 2 and own["last_title"] == "Private"
+    ctx = interaction(channel, USER + 1)
+    asyncio.run(worker.hevy_routines_cmd.callback(ctx, SimpleNamespace(id=USER, display_name="Alex")))
+    card = ctx.response.send_message.await_args.kwargs["embed"]
+    assert "Public" in card.description and "1 session" in card.description
+    assert "Private" not in card.description and "Removed" not in card.description

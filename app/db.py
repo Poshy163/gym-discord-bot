@@ -4281,6 +4281,35 @@ class Database:
         with self._conn() as c:
             return list(c.execute("SELECT * FROM hevy_account"))
 
+    def hevy_link_current(self, user_id: int, linked_at: str) -> bool:
+        """Check a worker snapshot after an await, without reading the key."""
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM hevy_account WHERE user_id=? AND linked_at=?",
+                (user_id, linked_at),
+            ).fetchone() is not None
+
+    def hevy_posted_in(self, user_id: int, workout_id: str, channel_id: int) -> bool:
+        """An edit notice may refer only to a workout shared in this same feed."""
+        with self._lock:
+            return self._connection.execute("""
+                SELECT 1 FROM hevy_feed_post
+                WHERE user_id=? AND workout_id=? AND channel_id=?
+                  AND kind='workout' AND status='sent'
+            """, (user_id, workout_id, channel_id)).fetchone() is not None
+
+    def hevy_last_shared_message(self, user_id: int, channel_id: int) -> int | None:
+        """Find an active workout's original Discord message in this feed."""
+        with self._lock:
+            row = self._connection.execute(f"""
+                SELECT p.message_id FROM hevy_feed_post p
+                JOIN hevy_imported h USING (user_id, workout_id)
+                WHERE p.user_id=? AND p.channel_id=? AND p.message_id IS NOT NULL
+                  AND h.retracted_at IS NULL AND {hevy_stats.SHARED_WORKOUT}
+                ORDER BY julianday(h.started_at) DESC, p.at DESC LIMIT 1
+            """, (user_id, channel_id)).fetchone()
+        return row[0] if row else None
+
     def hevy_unlink(self, user_id: int) -> bool:
         """Remove the account, its feed records (by cascade) and its imports."""
         with self._conn() as c:
@@ -4539,8 +4568,10 @@ class Database:
                 ),
             )
 
-    def hevy_routine_usage(self, user_id: int) -> list[sqlite3.Row]:
-        """Sessions per routine for one member, most-used first.
+    def hevy_routine_usage(
+        self, user_id: int, *, shared_in: int | None = None,
+    ) -> list[sqlite3.Row]:
+        """Active sessions per routine for one member, most-used first.
 
         One row per distinct ``routine_id`` (NULL = workouts logged outside any
         routine): session count, first/last start, and the title of the most
@@ -4548,27 +4579,31 @@ class Database:
         deleted in Hevy and its id no longer resolves to a name. Only rows with
         a ``started_at`` count; pre-migration rows have no shape yet and would
         otherwise surface as a ghost routine with no dates."""
-        with self._conn() as c:
-            return list(c.execute(
-                """
+        with self._lock:
+            return list(self._connection.execute(
+                f"""
+                WITH eligible AS (
+                    SELECT routine_id, started_at, title FROM hevy_imported h
+                    WHERE h.user_id=:uid AND h.started_at IS NOT NULL AND h.retracted_at IS NULL
+                      AND (:feed IS NULL OR EXISTS (
+                          SELECT 1 FROM hevy_feed_post p
+                          WHERE p.channel_id=:feed AND {hevy_stats.SHARED_WORKOUT}
+                      ))
+                )
                 SELECT routine_id,
                        COUNT(*)        AS sessions,
                        MIN(started_at) AS first_at,
                        MAX(started_at) AS last_at,
                        (
-                         SELECT h2.title FROM hevy_imported h2
-                          WHERE h2.user_id = h.user_id
-                            AND COALESCE(h2.routine_id, '') =
-                                COALESCE(h.routine_id, '')
-                            AND h2.started_at IS NOT NULL
+                         SELECT h2.title FROM eligible h2
+                          WHERE h2.routine_id IS h.routine_id
                           ORDER BY h2.started_at DESC LIMIT 1
                        ) AS last_title
-                  FROM hevy_imported h
-                 WHERE user_id = ? AND started_at IS NOT NULL
+                  FROM eligible h
                  GROUP BY routine_id
                  ORDER BY sessions DESC, last_at DESC
                 """,
-                (user_id,),
+                {"uid": user_id, "feed": shared_in},
             ))
 
     def hevy_equipment_map_refresh(self, templates: "Iterable[dict]") -> int:
@@ -4744,7 +4779,7 @@ class Database:
     def hevy_imported_count(self, user_id: int) -> int:
         with self._conn() as c:
             return int(c.execute(
-                "SELECT COUNT(*) FROM hevy_imported WHERE user_id = ?",
+                "SELECT COUNT(*) FROM hevy_imported WHERE user_id = ? AND retracted_at IS NULL",
                 (user_id,),
             ).fetchone()[0])
 
@@ -4831,8 +4866,8 @@ class Database:
     ) -> None:
         """Record how many provenance-linked lift rows an import wrote.
 
-        Separate from :meth:`hevy_mark_workout` — the claim must stay a bare
-        claim-before-work INSERT, and this count only exists after the write."""
+        For an existing ledger entry. New imports use :meth:`hevy_import_lifts`
+        to save the claim, count and sets in one transaction."""
         with self._conn() as c:
             c.execute(
                 "UPDATE hevy_imported SET lifts_linked = ? "
@@ -4893,6 +4928,47 @@ class Database:
             len(rows),
         )
 
+    @staticmethod
+    def _insert_hevy_lifts(c, user_id, workout_id, guild_id, username, lifts, logged_at):
+        ts = _normalize_iso(logged_at)
+        c.executemany("""
+            INSERT INTO lifts
+                (guild_id, user_id, username, equipment, weight_kg, bodyweight_add,
+                 logged_at, raw, reps, hevy_workout_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, ((guild_id, user_id, username, lift.equipment, lift.weight_kg,
+               int(bool(lift.bodyweight_add)), ts, lift.raw, getattr(lift, "reps", None),
+               workout_id) for lift in lifts))
+
+    def hevy_import_lifts(
+        self, user_id: int, workout_id: str, guild_id: int, username: str,
+        lifts: list, logged_at: datetime | None,
+    ) -> bool:
+        """Commit the import claim and its sets together. Failed writes can retry."""
+        with self._conn() as c:
+            # Unlinking removes the import history but retains recorded lifts.
+            # On a later re-link, restore provenance without duplicating those
+            # rows or replaying a public announcement.
+            existing = c.execute(
+                "SELECT COUNT(*) FROM lifts WHERE user_id=? AND hevy_workout_id=?",
+                (user_id, workout_id),
+            ).fetchone()[0]
+            claimed = c.execute("""
+                INSERT OR IGNORE INTO hevy_imported (user_id, workout_id, imported_at, lifts_linked)
+                SELECT user_id, ?, ?, ? FROM hevy_account WHERE user_id=?
+            """, (workout_id, _normalize_iso(None), existing or len(lifts), user_id))
+            if not claimed.rowcount or existing:
+                return False
+            self._insert_hevy_lifts(c, user_id, workout_id, guild_id, username, lifts, logged_at)
+            if self.audit_live:
+                for lift in lifts:
+                    self._audit(
+                        c, guild_id, "data", "lift_add", actor_id=user_id, actor_name=username,
+                        subject_id=user_id, subject_name=username,
+                        detail=f"{lift.equipment} {lift.weight_kg:g}kg",
+                    )
+            return True
+
     def hevy_replace_lifts(
         self, user_id: int, workout_id: str, guild_id: int, username: str,
         lifts: list, logged_at: datetime | None,
@@ -4900,36 +4976,15 @@ class Database:
     ) -> tuple[int, int]:
         """Swap a workout's lifts for a fresh payload, in ONE transaction.
 
-        Returns ``(deleted, inserted)``. Single-transaction is mandatory, not
-        tidy: split in two, a crash between them leaves the member's lifts
-        deleted and never re-added. The INSERT is inlined rather than calling
-        :meth:`add_lifts` because ``_conn()`` issues BEGIN IMMEDIATE and cannot
-        nest — the same duplication ``add_lifts_returning_ids`` carries."""
-        ts = _normalize_iso(logged_at)
+        Return the numbers of deleted and inserted sets."""
         with self._conn() as c:
             cur = c.execute(
                 "DELETE FROM lifts WHERE user_id = ? AND hevy_workout_id = ?",
                 (user_id, workout_id),
             )
             deleted = cur.rowcount or 0
-            inserted = 0
-            for lift in lifts:
-                c.execute(
-                    """
-                    INSERT INTO lifts
-                    (guild_id, user_id, username, equipment, weight_kg,
-                     bodyweight_add, message_id, channel_id, logged_at,
-                     raw, reps, hevy_workout_id)
-                    VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
-                    """,
-                    (
-                        guild_id, user_id, username,
-                        lift.equipment, lift.weight_kg,
-                        1 if lift.bodyweight_add else 0,
-                        ts, lift.raw, getattr(lift, "reps", None), workout_id,
-                    ),
-                )
-                inserted += 1
+            self._insert_hevy_lifts(c, user_id, workout_id, guild_id, username, lifts, logged_at)
+            inserted = len(lifts)
             c.execute(
                 "UPDATE hevy_imported SET lifts_linked = ?, updated_at = ? "
                 "WHERE user_id = ? AND workout_id = ?",

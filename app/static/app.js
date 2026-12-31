@@ -18,10 +18,16 @@ for (const el of document.querySelectorAll('[data-icon]')) {
 function setTheme(name) {
   document.documentElement.dataset.theme = name;
   $('#theme').innerHTML = icon(name === 'light' ? 'moon' : 'sun');
-  localStorage.setItem('journal-theme', name);
 }
-setTheme(localStorage.getItem('journal-theme') || 'dark');
-$('#theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+// Browsers may deny access to site storage or only allow reads.
+let theme;
+try { theme = localStorage.getItem('journal-theme'); } catch { /* Use the default. */ }
+setTheme(theme === 'light' ? 'light' : 'dark');
+$('#theme').onclick = () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  setTheme(next);
+  try { localStorage.setItem('journal-theme', next); } catch { /* Keep the in-page choice. */ }
+};
 $('#refresh').onclick = () => load();
 let data, plotObserver, period = 0, selected = 'weight', page = 0;
 const DAY = 86400000;
@@ -44,10 +50,10 @@ function drawChart(series, metric) {
   const weights = metric.key === 'weight';
   const goal = weights && data.goal;
   const average = weights && series.length > 1;
-  const all = metric.points.map(([time,value])=>[+new Date(time),value]);
   const points = series.map(([time,value])=>[+new Date(time),value]);
   const rolling = [];
   if (average) {
+    const all = metric.points === series ? points : metric.points.map(([time,value])=>[+new Date(time),value]);
     let left = 0, sum = 0;
     all.forEach(([time, value],i)=>{
       sum += value;
@@ -55,8 +61,12 @@ function drawChart(series, metric) {
       if (time >= points[0][0]) rolling.push([time, sum/(i-left+1)]);
     });
   }
-  const values = [...points,...rolling].map(p=>p[1]);
-  let low = Math.min(...values), high = Math.max(...values);
+  // Large histories can exceed the engine's argument limit for Math.min(...values).
+  let low = Infinity, high = -Infinity;
+  for (const list of [points, rolling]) for (const [, value] of list) {
+    low = Math.min(low, value);
+    high = Math.max(high, value);
+  }
   const padding = Math.max(0.2,(high-low)*.18);
   // A distant goal should not compress a subtle change in weight into a flat line.
   const showGoal = goal && goal >= low-padding*2 && goal <= high+padding*2;
@@ -189,7 +199,8 @@ function weighInTime(row, index) {
 function historyPanel(full) {
   const total=data.weights.length, size=full ? 15 : 4;
   page = Math.min(page, Math.max(0,Math.ceil(total/size)-1));
-  const rows = data.weights.slice().reverse().slice(page*size,(page+1)*size);
+  const end = total - page * size;
+  const rows = data.weights.slice(Math.max(0,end-size),end).reverse();
   return `<section class="panel"><div class="row"><h2>${full?'Weight history':'Recent weigh-ins'}</h2>
     ${full ? `<button id="export" class="link">${icon('download')} Export CSV</button>` : '<a href="/weight" class="link">History '+icon('chevron')+'</a>'}</div>
     ${full && rows.length ? `<div class="scroll"><table><thead><tr><th>Recorded</th><th>Weight</th><th>Change</th><th>Composition</th><th>Actions</th></tr></thead>
@@ -287,11 +298,11 @@ function weightStats() {
     <div class="row"><span class="muted">All weigh-ins</span><b>${data.weights.length}</b></div>
     <div class="row"><span class="muted">Scale last synced</span><small>${dateTime(data.scale.last_synced_at)}</small></div></section>`;
 }
-async function syncScale(button, days) {
+async function syncScale(button) {
   button.disabled=true;
   button.textContent='Syncing…';
   try {
-    const r=await request('/api/scale',{action:'sync',days});
+    const r=await request('/api/scale',{action:'sync'});
     await load();
     toast(r.error || `Scale synced · ${r.new} new readings, ${r.metrics} new metrics`);
   } catch(err) { toast(err.message);button.disabled=false;button.textContent='Retry sync'; }
@@ -304,16 +315,29 @@ function connectScale() {
     <label>Weight sensor<input list="sensors" name="entity" placeholder="sensor.my_weight" value="${esc(s.entity)}"></label>
     <datalist id="sensors"></datalist><div id="sensor-list" class="stack"></div>`,
     async fields=>{await request('/api/scale',{action:'link',...fields});await load();toast('Scale connected');},'Connect');
-  $('#discover').onclick=async e=>{
+  const list=form.querySelector('#sensor-list'), options=form.querySelector('#sensors');
+  let discovery = 0;
+  form.elements.url.oninput = form.elements.token.oninput = () => {
+    discovery++;
+    options.replaceChildren();
+    list.replaceChildren();
+  };
+  form.querySelector('#discover').onclick=async e=>{
     const btn=e.currentTarget;
     btn.disabled=true;
-    const list=$('#sensor-list');
+    const version=++discovery;
+    const previous=form.elements.entity.value;
+    options.replaceChildren();
+    list.textContent='Finding weight sensors…';
     try {
       const {sensors}=await request('/api/scale',{action:'discover',...Object.fromEntries(new FormData(form))});
-      list.innerHTML=sensors.map(s=>`<button type="button" style="white-space:normal;overflow-wrap:anywhere">${esc(s.name)}</button>`).join('') || '<small>No weight sensors found.</small>';
+      if (version !== discovery) return;
+      options.innerHTML=sensors.map(s=>`<option value="${esc(s.entity)}">${esc(s.name)}</option>`).join('');
+      list.innerHTML=sensors.map(s=>`<button type="button" style="white-space:normal;overflow-wrap:anywhere">
+        <span>${esc(s.name)}${s.entity===s.name?'':`<small>${esc(s.entity)}</small>`}</span></button>`).join('') || '<small>No weight sensors found.</small>';
       list.querySelectorAll('button').forEach((el,i)=>el.onclick=()=>{form.elements.entity.value=sensors[i].entity;});
-      if(sensors.length===1) form.elements.entity.value=sensors[0].entity;
-    } catch(err) { list.textContent=err.message; }
+      if(sensors.length===1 && form.elements.entity.value===previous) form.elements.entity.value=sensors[0].entity;
+    } catch(err) { if (version === discovery) list.textContent=err.message; }
     finally {btn.disabled=false;}
   };
 }
@@ -321,7 +345,7 @@ function connectScale() {
 async function editSetting(item) {
   const {key,kind,value,secret,min,max,choices}=item;
   const label=esc(item.label), initial=esc(value);
-  let control = `<input name="value" value="${initial}" type="${secret?'password':kind==='int'||kind==='float'?'number':'text'}" autocomplete="off" ${min==null?'':'min="'+min+'"'} ${max==null?'':'max="'+max+'"'}>`;
+  let control = `<input name="value" value="${initial}" type="${secret?'password':kind==='int'||kind==='float'?'number':'text'}" autocomplete="off" ${kind==='float'?'step="any"':''} ${min==null?'':'min="'+min+'"'} ${max==null?'':'max="'+max+'"'}>`;
   if(kind==='bool') {
     const on=['1','true','on','yes','y'].includes(value.toLowerCase());
     control=`<select name="value"><option value="1" ${on?'selected':''}>Yes</option><option value="0" ${on?'':'selected'}>No</option></select>`;
@@ -351,9 +375,8 @@ async function equipment() {
   form.querySelector('#filter').oninput=draw;
   draw();
 }
-async function settingsPage() {
+function settingsPage(config) {
   const s=data.scale;
-  const config=await request('/api/settings');
   const items=config.groups.flatMap(g=>g.items);
   const satellite = items.find(it=>it.key==='STRAVA_MAPBOX_TOKEN')?.is_set ?
     `<div class="stack"><small>Strava map setting · ${esc(config.legacy_map_style)}<br>
@@ -443,10 +466,14 @@ function chooseProfile() {
   $('#bind').onclick=()=>dialog('Use this profile?',`<p>${esc($('#profile').selectedOptions[0].textContent)}</p><small>Other profiles remain stored separately.</small>`,
     async()=>{await request('/api/profile',{key:$('#profile').value});await load();},'Use profile');
 }
+let loadVersion = 0;
 async function load() {
+  const version = ++loadVersion;
   view.setAttribute('aria-busy','true');
   try {
-    data=await request('/api/me');
+    const snapshot=await request('/api/me');
+    if (version !== loadVersion) return;
+    data=snapshot;
     if(data.profiles) return chooseProfile();
     configure(data.timezone,load);
     $('#day').textContent=fmt(Date.now(),{weekday:matchMedia('(max-width:760px)').matches?'short':'long',day:'numeric',month:'long',year:'numeric'});
@@ -456,15 +483,21 @@ async function load() {
     $('#status').textContent=s.disabled?'Scale paused':s.error?'Sync issue':s.linked?'Scale linked':'Local journal';
     $('#status').classList.toggle('warning',!!s.error || s.disabled);
     $('#status').title=s.error || (s.linked?'Last scale sync · '+dateTime(s.last_synced_at):'Manual entries');
-    if(tab==='settings') await settingsPage();
+    if(tab==='settings') {
+      const config=await request('/api/settings');
+      if (version === loadVersion) settingsPage(config);
+    }
     else if(tab==='training'||tab==='nutrition') renderFitness(view,tab,data);
     else if(tab==='hevy') await renderHevy(view);
     else if(tab==='health') await renderHealth(view,data);
     else renderWeight(tab==='weight');
   } catch(err) {
+    if (version !== loadVersion) return;
     view.innerHTML=`<div class="panel stack" role="alert"><h2>Couldn’t load your journal</h2><p>${esc(err.message)}</p><button id="retry">Try again</button></div>`;
     $('#retry').onclick=load;
-  } finally {view.setAttribute('aria-busy','false');}
+  } finally {
+    if (version === loadVersion) view.setAttribute('aria-busy','false');
+  }
 }
 if(tab==='weight' && location.hash) selected=location.hash.slice(1);
 load();

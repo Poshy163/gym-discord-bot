@@ -1,7 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {workoutHistory} from '../app/static/fitness.js';
-import {duration} from '../app/static/ui.js';
+import {linkedWorkouts, workoutHistory} from '../app/static/fitness.js';
+import {configure, duration} from '../app/static/ui.js';
+
+test('workout search supports local ISO days, devices and source filters together', () => {
+    configure('Australia/Adelaide');
+    const controls = {};
+    const panel = {querySelector:key => controls[key] ??= {value:'', setAttribute(){}}};
+    linkedWorkouts(panel, {
+        apple:[{started_at:'2026-02-11T14:00:00Z', activity:'Jog', source_name:'Watch'}],
+        cardio:[{logged_at:'2026-02-11T03:00:00Z', activity:'Cycling', segments:[], minutes:10}],
+        hevy:{workouts:[]}, strava:{workouts:[]}, workout_groups:[{apple:0}, {cardio:0}],
+    });
+    const search = query => {
+        controls.input.value = query;
+        controls.input.oninput();
+        return controls['[data-results]'].innerHTML;
+    };
+    assert.match(search('2026-02-12'), /Jog/);
+    assert.doesNotMatch(search('2026-02-11'), /Jog/);
+    assert.match(search('12 Feb 2026'), /Jog/);
+    assert.match(search(' WATCH '), /Jog/);
+    controls['.workout-filter select'].value = 'cardio';
+    assert.match(search('watch'), /No workouts match/);
+    assert.match(search(''), /Cycling/);
+});
 
 test('show short workouts in seconds and do not round partial minutes away', () => {
     assert.equal(duration(null), '—');

@@ -152,6 +152,12 @@ _box = secretbox.SecretBox.open_at(DB_PATH)
 CFG = config_mod.load(db, decrypt=_box.decryptor())
 config_mod.install_logging(CFG)
 
+# These live settings control the active Discord bridge.
+HEVY_DISABLED: bool
+HEVY_FEED_CHANNEL_ID: int | None
+HEVY_POLL_MINUTES: int
+HEVY_EDIT_SYNC: bool
+
 
 def _bind_config(cfg: config_mod.Config) -> None:
     """(Re)bind every config-derived module global from ``cfg``.
@@ -276,10 +282,11 @@ def _bind_config(cfg: config_mod.Config) -> None:
     g["APPLE_HEALTH_FEED_CHANNEL_ID"] = cfg["APPLE_HEALTH_FEED_CHANNEL_ID"]
 
     # -- Hevy -------------------------------------------------------------
-    g["HEVY_DISABLED"] = cfg["HEVY_DISABLED"]
-    g["HEVY_FEED_CHANNEL_ID"] = cfg["HEVY_FEED_CHANNEL_ID"]
-    g["HEVY_POLL_MINUTES"] = cfg["HEVY_POLL_MINUTES"]
-    g["HEVY_EDIT_SYNC"] = cfg["HEVY_EDIT_SYNC"]
+    global HEVY_DISABLED, HEVY_FEED_CHANNEL_ID, HEVY_POLL_MINUTES, HEVY_EDIT_SYNC
+    HEVY_DISABLED = cfg["HEVY_DISABLED"]
+    HEVY_FEED_CHANNEL_ID = cfg["HEVY_FEED_CHANNEL_ID"]
+    HEVY_POLL_MINUTES = cfg["HEVY_POLL_MINUTES"]
+    HEVY_EDIT_SYNC = cfg["HEVY_EDIT_SYNC"]
 
     # -- Home Assistant ---------------------------------------------------
     # No URL or token here: each member's own credential lives encrypted in
@@ -1815,21 +1822,6 @@ def _zero_quip(kind: str) -> str:
     return random.choice(pool)
 
 
-def _is_nutrition_tracking(guild_id: int, target: object) -> bool:
-    """True when ``target`` has a calorie or protein target set.
-
-    Gates the "did you mean to log that?" nudge, so the bot stays silent for
-    people who never asked it to watch their food.
-    """
-    target_id = int(getattr(target, "id", 0) or 0)
-    if not target_id:
-        return False
-    return (
-        db.calorie_goal_get(guild_id, target_id) is not None
-        or db.protein_goal_get(guild_id, target_id) is not None
-    )
-
-
 async def _handle_calorie_message(
     message: discord.Message, target: object,
     kcal: float, unit: str, note: str | None,
@@ -2000,8 +1992,7 @@ async def _handle_calorie_food_message(
         )
         return
 
-    # Combined card (🍎🥩) — mirrors _handle_combined_nutrition so the shared ❌
-    # undo path removes both the calorie and protein entries via the source id.
+    # The shared ❌ undo path resolves both entries via the source message ID.
     window = _day_window_for(logged_at)
     cal_total, _ = db.calorie_total_between(guild_id, target_id, *window)
     pro_total, _ = db.protein_total_between(guild_id, target_id, *window)
@@ -2860,243 +2851,6 @@ def _protein_status(
         ceiling=True, label="headroom",
     )
     return text + _target_label_suffix(label), colour
-
-
-async def _handle_protein_message(
-    message: discord.Message, target: object, grams: float,
-    *, logged_at: datetime | None = None, note: str | None = None,
-) -> None:
-    """Persist a chat-message protein entry (`40p`, `40g protein`).
-
-    ``logged_at`` backdates the entry (e.g. `40p yesterday`); None files it
-    under the message time. ``note`` annotates the reply card — used to show
-    the per-100g scaling a `43p 110g` post applied."""
-    guild_id = _msg_guild_id(message)
-    target_id = int(getattr(target, "id"))
-    goal = db.protein_goal_get(guild_id, target_id)
-    if goal is None:
-        suffix = _target_suffix(message.author, target)
-        try:
-            await message.reply(
-                f"No protein target set{suffix} yet — run "
-                "`/protein setup <grams>` first (e.g. `180`).",
-                mention_author=False,
-            )
-        except discord.HTTPException:
-            pass
-        return
-    if grams <= 0:
-        try:
-            await message.reply(_zero_quip("protein"), mention_author=False)
-        except discord.HTTPException:
-            pass
-        return
-    if grams > _MAX_PROTEIN_ENTRY_G:
-        try:
-            await message.reply(
-                f"That's over {_MAX_PROTEIN_ENTRY_G}g of protein in one entry — "
-                "looks like a typo, so I didn't log it.",
-                mention_author=False,
-            )
-        except discord.HTTPException:
-            pass
-        return
-    try:
-        entry_id = db.protein_add(
-            guild_id, target_id, _display_name(target), grams,
-            raw=message.content.strip()[:80],
-            logged_at=logged_at, message_id=message.id,
-            actor_id=message.author.id,
-            actor_name=_display_name(message.author),
-        )
-    except Exception:
-        LOG.exception("Failed to store protein entry for user %s", target_id)
-        return
-    LOG.info("Stored %.0fg protein for %s in #%s", grams, target, message.channel)
-    await _reply_protein_logged(
-        message, target, goal, grams, logged_at=logged_at, note=note,
-        entry_id=entry_id,
-    )
-
-
-async def _reply_protein_logged(
-    message: discord.Message, target: object, goal: sqlite3.Row, grams: float,
-    *, logged_at: datetime | None = None, note: str | None = None,
-    entry_id: int = 0,
-) -> None:
-    """React ✅ and reply with what was added + that day's running total vs max.
-
-    ``logged_at`` (a backdated post) anchors the total to that day and notes
-    it. ``note`` is a short annotation for the card (e.g. the serving weight a
-    per-100g post was scaled by)."""
-    try:
-        await message.add_reaction("✅")
-    except discord.HTTPException:
-        pass
-    guild_id = _msg_guild_id(message)
-    target_id = int(getattr(target, "id"))
-    total, _n = db.protein_total_between(
-        guild_id, target_id, *_day_window_for(logged_at),
-    )
-    streak = _protein_streak(target_id)
-    banner = _streak_milestone_banner(
-        "protein", streak, first_today=(logged_at is None and _n == 1),
-    )
-    suffix = _target_suffix(message.author, target)
-    status, colour = _protein_status_pair(target_id, total, logged_at)
-    try:
-        reply = await message.reply(
-            embed=_log_card(
-                ui.PROTEIN,
-                f"+{protein_mod.format_grams(grams)} protein"
-                f"{suffix}{_backdate_label(logged_at)}",
-                status, colour,
-                author=target, streak=streak, banner=banner,
-                note=_safe_label(note, limit=64) if note else None,
-            ),
-            mention_author=False,
-        )
-    except discord.HTTPException:
-        return
-    _remember_reply(reply, target_id, protein_id=entry_id)
-    # ❌ affordance — the legacy undo path resolves the entry via this reply's
-    # reference, so no tracking row is needed.
-    try:
-        await reply.add_reaction("❌")
-    except discord.HTTPException:
-        pass
-
-
-async def _handle_combined_nutrition(
-    message: discord.Message, target: object, kcal: float, grams: float,
-    *, logged_at: datetime | None = None, basis: str | None = None,
-) -> None:
-    """Log a message that carries BOTH a calorie and a protein amount
-    (`500c and 40p`) — stores each entry the user is tracking and posts one
-    combined reply. ``logged_at`` backdates both (e.g. `500c and 40p yesterday`).
-    ``basis`` names the per-100g scaling applied (`895kj 14.7p 110g`), shown
-    under the totals so the arithmetic can be checked against the label."""
-    guild_id = _msg_guild_id(message)
-    target_id = int(getattr(target, "id"))
-    cal_goal = db.calorie_goal_get(guild_id, target_id)
-    pro_goal = db.protein_goal_get(guild_id, target_id)
-    suffix = _target_suffix(message.author, target)
-    if cal_goal is None and pro_goal is None:
-        try:
-            await message.reply(
-                f"No calorie or protein target set{suffix} yet — run "
-                "`/calories setup` and/or `/protein setup` first.",
-                mention_author=False,
-            )
-        except discord.HTTPException:
-            pass
-        return
-
-    raw = message.content.strip()[:80]
-    logged: list[str] = []      # "**500 cal**", "**40 g** protein"
-    skipped: list[str] = []
-    cal_id = pro_id = 0
-    # The day's running total per macro — None for a macro this reply doesn't
-    # show, which is what tells the renderer to leave its meter off entirely.
-    cal_total: float | None = None
-    pro_total: float | None = None
-
-    window = _day_window_for(logged_at)
-    if cal_goal is not None:
-        if 0 < kcal <= _MAX_ENTRY_KCAL:
-            cal_id = db.calorie_add(
-                guild_id, target_id, _display_name(target), kcal,
-                raw=raw, logged_at=logged_at, message_id=message.id,
-                actor_id=message.author.id,
-                actor_name=_display_name(message.author),
-            )
-            cal_total, _n = db.calorie_total_between(
-                guild_id, target_id, *window,
-            )
-            logged.append(f"**{calories.format_kcal(kcal)}**")
-        else:
-            skipped.append("calories (looks like a typo)")
-    elif kcal > 0:
-        skipped.append("calories (run `/calories setup`)")
-
-    if pro_goal is not None:
-        if 0 < grams <= _MAX_PROTEIN_ENTRY_G:
-            pro_id = db.protein_add(
-                guild_id, target_id, _display_name(target), grams,
-                raw=raw, logged_at=logged_at, message_id=message.id,
-                actor_id=message.author.id,
-                actor_name=_display_name(message.author),
-            )
-            pro_total, _n = db.protein_total_between(
-                guild_id, target_id, *window,
-            )
-            logged.append(f"**{protein_mod.format_grams(grams)}** protein")
-        else:
-            skipped.append("protein (looks like a typo)")
-    elif grams > 0:
-        skipped.append("protein (run `/protein setup`)")
-
-    if not logged:
-        note = ", ".join(skipped) if skipped else "nothing"
-        try:
-            await message.reply(f"Didn't log {note}.", mention_author=False)
-        except discord.HTTPException:
-            pass
-        return
-
-    LOG.info(
-        "Stored combined entry (%s) for %s in #%s",
-        " + ".join(logged), target, message.channel,
-    )
-    try:
-        await message.add_reaction("✅")
-    except discord.HTTPException:
-        pass
-    # Notes that ride under the meters: the per-100g basis a `895kj 14.7p 110g`
-    # post scaled by, then anything this message asked for but couldn't log.
-    notes = [
-        n for n in (basis, f"skipped {', '.join(skipped)}" if skipped else "")
-        if n
-    ]
-    tail = "".join(f"\n{ui.subtext(n)}" for n in notes)
-    # Stashed with the reply so a later restate can put the tail back verbatim —
-    # re-deriving it would lose the scaling this particular post applied. The
-    # headline rides along for the plain-text replies still in history; a card
-    # keeps its own title through a restate.
-    headline = (
-        f"{ui.FOOD}{ui.PROTEIN} Logged {' + '.join(logged)}{suffix}"
-        f"{_backdate_label(logged_at)}"
-    )
-    # One renderer for the meters, each macro's own streak, and the single
-    # "Using Weekend Targets" caption — shared with the card
-    # _restate_one_reply rewrites when an earlier entry later changes.
-    status, colour = _combined_status(
-        target_id, cal_total=cal_total, pro_total=pro_total,
-        logged_at=logged_at,
-    )
-    try:
-        # Both macro icons title the card, marking it a combined reply; the undo
-        # handler removes every nutrition entry tied to the source message.
-        reply = await message.reply(
-            embed=_log_card(
-                f"{ui.FOOD}{ui.PROTEIN}",
-                f"Logged {' + '.join(logged)}{suffix}"
-                f"{_backdate_label(logged_at)}",
-                status + tail, colour,
-                author=target,
-            ),
-            mention_author=False,
-        )
-    except discord.HTTPException:
-        return
-    _remember_reply(
-        reply, target_id, calorie_id=cal_id, protein_id=pro_id,
-        headline=headline, footnote=tail.lstrip("\n") or None,
-    )
-    try:
-        await reply.add_reaction("❌")
-    except discord.HTTPException:
-        pass
 
 
 # The game-icon refresh moved to app/supervisor.py: it has no Discord
@@ -4612,54 +4366,6 @@ async def _run_startup_backfill() -> None:
     db.audit_live = True
 
 
-async def _backfill_message_logs() -> None:  # pragma: no cover - discord runtime
-    """Seed the message log from recent channel history.
-
-    Scans every readable text channel in every guild for the last
-    ``MESSAGE_LOG_BACKFILL_DAYS`` days so the dashboard's activity feed has data
-    immediately on startup. The full window is re-scanned every boot (rather than
-    resuming from the newest stored message) so any messages that were previously
-    deleted are restored — logging dedupes on message id, so re-scans are cheap
-    and never duplicate.
-    """
-    if not ENABLE_MESSAGE_LOGGING or MESSAGE_LOG_BACKFILL_DAYS <= 0:
-        return
-    after = datetime.now(timezone.utc) - timedelta(
-        days=MESSAGE_LOG_BACKFILL_DAYS
-    )
-    for guild in bot.guilds:
-        logged = 0
-        for channel in guild.text_channels:
-            perms = channel.permissions_for(guild.me)
-            if not (perms.read_messages and perms.read_message_history):
-                continue
-            try:
-                async for msg in channel.history(
-                    limit=None, after=after, oldest_first=True,
-                ):
-                    media = await _message_media(msg)
-                    if not msg.content and not media:
-                        continue
-                    if db.message_log_add(
-                        guild.id, msg.author.id, msg.content,
-                        channel_id=channel.id, channel_name=channel.name,
-                        message_id=msg.id, at=msg.created_at,
-                        attachments=media,
-                    ):
-                        logged += 1
-            except discord.Forbidden:
-                continue
-            except discord.HTTPException:
-                LOG.warning(
-                    "Message-log backfill: HTTP error scanning #%s", channel,
-                )
-                continue
-        LOG.info(
-            "Message-log backfill for %s: %d new messages (since %s)",
-            guild, logged, after.isoformat(timespec="seconds"),
-        )
-
-
 def _looks_like_log_attempt(text: str) -> bool:
     """True if a DM message looks like one of the freeform logging shortcuts.
     Used to decide whether to nudge a user about ``/server`` when we can't pin
@@ -4678,109 +4384,6 @@ def _looks_like_log_attempt(text: str) -> bool:
         return True
     lifts, _ = _split_reasonable_lifts(parse_message(text))
     return bool(lifts and _should_auto_store(lifts))
-
-
-def _attachment_kind(att: discord.Attachment) -> str:
-    """Classify an attachment as ``image`` / ``video`` / ``file`` from its
-    content-type, falling back to the filename extension."""
-    ct = (att.content_type or "").lower()
-    name = (att.filename or "").lower()
-    if ct.startswith("image/") or name.endswith(
-        (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".heic")
-    ):
-        return "image"
-    if ct.startswith("video/") or name.endswith(
-        (".mp4", ".webm", ".mov", ".mkv", ".avi")
-    ):
-        return "video"
-    return "file"
-
-
-async def _store_attachment(att: discord.Attachment, guild_id: int) -> str | None:
-    """Download one attachment into ``MEDIA_DIR`` and return its dashboard-served
-    relative path (``<guild_id>/<id><ext>``), or None if it couldn't be saved.
-
-    Idempotent: a file already on disk (from a previous live-log or backfill
-    pass) is reused rather than re-downloaded. Oversized attachments and any
-    download failure return None so the caller keeps the (expiring) remote URL.
-    """
-    if MEDIA_MAX_MB > 0 and att.size and att.size > MEDIA_MAX_MB * 1024 * 1024:
-        return None
-    ext = os.path.splitext(att.filename or "")[1].lower()
-    # Keep only a safe alphanumeric extension; drop anything weird.
-    if not re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ext or ""):
-        ext = ""
-    rel = f"{guild_id}/{att.id}{ext}"
-    dest = os.path.join(MEDIA_DIR, str(guild_id), f"{att.id}{ext}")
-    try:
-        if os.path.exists(dest) and os.path.getsize(dest) > 0:
-            return rel  # already stored
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        await att.save(dest, use_cached=False)
-        return rel
-    except (discord.HTTPException, OSError) as exc:
-        LOG.warning("Couldn't store attachment %s: %s", att.id, exc)
-        # Clean up a half-written file so a retry can succeed.
-        try:
-            if os.path.exists(dest) and os.path.getsize(dest) == 0:
-                os.remove(dest)
-        except OSError:
-            pass
-        return None
-
-
-async def _message_media(message: discord.Message) -> str | None:
-    """Collect every attachment (images, videos, GIFs and any other uploaded
-    file) plus embedded image/GIF media from a message, as a JSON list of
-    ``{"url", "kind", "name", "stored"}`` items, or None when there's none.
-
-    Uploaded attachments are downloaded into ``MEDIA_DIR`` and referenced by a
-    local ``/media/...`` path (``stored: true``) so they outlive Discord's
-    expiring CDN links and survive the message being deleted. Embed media
-    (Tenor/Giphy GIFs, link-preview images) stays as the original remote URL
-    (``stored: false``) — it's hosted elsewhere and doesn't expire with Discord.
-    Powers the photos/GIFs/files shown in the dashboard Messages tab.
-    """
-    items: list[dict] = []
-    seen: set[str] = set()
-
-    def _add(url: str | None, kind: str, *, name: str | None = None,
-             stored: bool = False) -> None:
-        if url and url not in seen:
-            seen.add(url)
-            item = {"url": url, "kind": kind, "stored": stored}
-            if name:
-                item["name"] = name
-            items.append(item)
-
-    for att in message.attachments:
-        kind = _attachment_kind(att)
-        rel = await _store_attachment(att, message.guild.id) if (
-            ENABLE_MEDIA_DOWNLOAD and message.guild is not None
-        ) else None
-        if rel is not None:
-            _add(f"/media/{rel}", kind, name=att.filename, stored=True)
-        else:
-            _add(att.url, kind, name=att.filename, stored=False)
-    for emb in message.embeds:
-        etype = (getattr(emb, "type", "") or "").lower()
-        vid = getattr(getattr(emb, "video", None), "url", None)
-        thumb = getattr(getattr(emb, "thumbnail", None), "url", None)
-        img = getattr(getattr(emb, "image", None), "url", None)
-        if etype == "gifv":
-            # Animated GIF (Tenor/Giphy): the mp4 loops like a GIF; fall back to
-            # the still thumbnail if there's no video url.
-            _add(vid, "video") if vid else _add(thumb, "image")
-        elif etype == "image":
-            _add(img or thumb or getattr(emb, "url", None), "image")
-    # Stickers render as images (PNG/APNG/GIF). Lottie stickers are vector JSON
-    # the dashboard can't display, so they're skipped here (the message is still
-    # logged via the on_message sticker check).
-    for sticker in getattr(message, "stickers", []) or []:
-        fmt = getattr(getattr(sticker, "format", None), "name", "") or ""
-        if fmt.lower() != "lottie":
-            _add(getattr(sticker, "url", None), "image", name=sticker.name)
-    return json.dumps(items) if items else None
 
 
 # A day of logs is a handful of messages; this caps the blast radius if a
@@ -5193,26 +4796,6 @@ async def _handle_calorie_edit(
     return True
 
 
-def _check_goal_hits(
-    guild_id: int, user_id: int,
-    prs: list[tuple[Lift, float | None]],
-) -> list[tuple[str, float, bool]]:
-    """For each PR that meets or exceeds an active goal, return the cleared
-    goals as (equipment, target_kg, bw) tuples. Cleared goals are deleted
-    from the DB so they don't keep firing on subsequent posts."""
-    cleared: list[tuple[str, float, bool]] = []
-    for lift, _prev in prs:
-        goal = db.goal_get(guild_id, user_id, lift.equipment)
-        if goal is None:
-            continue
-        if lift.weight_kg >= goal["target_kg"]:
-            cleared.append((
-                lift.equipment, goal["target_kg"], bool(goal["bw"])
-            ))
-            db.goal_remove(guild_id, user_id, lift.equipment)
-    return cleared
-
-
 # A ❌ reaction is matched to one of our nutrition replies by its leading glyph,
 # so this tuple is a *wire format*, not decoration: every reply already sitting
 # in Discord's history must keep matching or its undo silently stops working.
@@ -5392,56 +4975,6 @@ async def _handle_nutrition_reaction_undo(
             await original.remove_reaction("✅", bot.user)  # type: ignore[arg-type]
         except discord.HTTPException:
             pass
-
-
-async def _handle_cardio_reaction_undo(
-    payload: discord.RawReactionActionEvent,
-) -> bool:
-    """Undo a passively logged cardio session from its confirmation reply."""
-    rec = db.cardio_get_reply(payload.message_id)
-    if rec is None:
-        return False
-    target_user_id = int(rec["target_user_id"])
-    allowed = {
-        int(rec["logger_user_id"]), target_user_id,
-    } | ADMIN_USER_IDS
-    if payload.user_id not in allowed:
-        return True
-    if not db.cardio_delete_reply(payload.message_id):
-        return True
-    removed = db.cardio_session_remove(
-        target_user_id, int(rec["session_id"]),
-    )
-    channel = bot.get_channel(payload.channel_id)
-    if channel is None:
-        try:
-            channel = await bot.fetch_channel(payload.channel_id)
-        except discord.HTTPException:
-            return True
-    try:
-        reply = await channel.fetch_message(payload.message_id)
-        await reply.edit(
-            content=None,
-            embed=ui.card(
-                "🏃 Cardio removed",
-                description=(
-                    "The tracked session was removed."
-                    if removed else "That session was already removed."
-                ),
-                colour=ui.NEUTRAL,
-            ),
-        )
-        await reply.clear_reaction("❌")
-    except discord.HTTPException:
-        pass
-    original_id = rec["original_message_id"]
-    if original_id is not None:
-        try:
-            original = await channel.fetch_message(int(original_id))
-            await original.remove_reaction("✅", bot.user)  # type: ignore[arg-type]
-        except discord.HTTPException:
-            pass
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -15109,627 +14642,6 @@ async def _stop_background_loops() -> None:
         await asyncio.gather(*running, return_exceptions=True)
 
 
-# ===========================================================================
-# Web dashboard data mirror (app/webui.py).
-#
-# Keeps the members / member_roles / guild_roles / guild_meta tables in step
-# with Discord and writes role/member changes to the audit log. Everything here
-# is gated on ENABLE_MEMBER_MIRROR (which also turns on the Server Members intent), so
-# it's inert for deployments that don't run the dashboard.
-# ===========================================================================
-
-def _member_display(member: "discord.Member") -> str:
-    return getattr(member, "display_name", None) or member.name
-
-
-def _member_avatar(member) -> str | None:
-    """Resolved Discord avatar URL (server avatar > user avatar > default).
-
-    ``display_avatar`` always returns something — a custom avatar when set, or
-    the user's default embed avatar — so the dashboard never has a broken image.
-    Stored at a fixed size to keep the CDN URL stable and the thumbnails crisp.
-    """
-    try:
-        asset = member.display_avatar
-        sized = asset.with_size(128) if hasattr(asset, "with_size") else asset
-        return str(sized.url)
-    except Exception:  # pragma: no cover - defensive
-        return None
-
-
-def _role_payload(role: "discord.Role") -> dict:
-    return {
-        "id": role.id,
-        "name": role.name,
-        "color": role.colour.value,
-        "position": role.position,
-        "managed": role.managed,
-    }
-
-
-def _sync_guild_snapshot(guild: "discord.Guild") -> None:
-    """Full refresh of one guild's roles + members into the DB mirror.
-
-    Synchronous (DB calls take the connection lock); callers run it directly
-    on the loop — it's fast for hobby-sized guilds and only runs on
-    startup / manual resync.
-    """
-    try:
-        db.set_guild_meta(guild.id, guild.name, guild.member_count or 0)
-        roles = [_role_payload(r) for r in guild.roles if not r.is_default()]
-        db.sync_guild_roles(guild.id, roles)
-        for m in guild.members:
-            db.upsert_member(
-                guild.id, m.id, m.name, _member_display(m),
-                is_bot=m.bot, present=True,
-                joined_at=m.joined_at.isoformat() if m.joined_at else None,
-                avatar=_member_avatar(m),
-            )
-            db.set_member_roles(
-                guild.id, m.id,
-                [r.id for r in m.roles if not r.is_default()],
-            )
-    except Exception:  # pragma: no cover - defensive
-        LOG.exception(
-            "Dashboard guild sync failed for %s", getattr(guild, "id", "?"),
-        )
-
-
-async def _webui_sync_all_guilds() -> None:  # pragma: no cover - discord runtime
-    """Mirror every guild the bot is in. Scheduled once from on_ready."""
-    for guild in bot.guilds:
-        _sync_guild_snapshot(guild)
-    LOG.info("Dashboard mirror synced %d guild(s)", len(bot.guilds))
-
-
-async def _webui_resync_guild(guild_id: int) -> bool:  # pragma: no cover
-    """Re-pull one guild on demand (the dashboard's ↻ Sync button)."""
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return False
-    # Members may not all be cached; pull them if the count looks short.
-    try:
-        if (guild.member_count or 0) > len(guild.members):
-            async for _ in guild.fetch_members(limit=None):
-                pass
-    except Exception:
-        LOG.info("fetch_members failed for %s", guild_id, exc_info=True)
-    _sync_guild_snapshot(guild)
-    return True
-
-
-async def _webui_list_channels(guild_id: int) -> list[dict]:  # pragma: no cover
-    """Text channels of a guild the bot could create an invite in.
-
-    Channels aren't mirrored into SQLite, so this reads the live guild. Returns
-    a name/id list ordered the way Discord shows them.
-    """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return []
-    me = guild.me
-    out: list[dict] = []
-    for ch in guild.text_channels:
-        perms = ch.permissions_for(me) if me is not None else None
-        if perms is not None and not perms.create_instant_invite:
-            continue
-        out.append({"id": str(ch.id), "name": ch.name})
-    return out
-
-
-async def _webui_voice_snapshot(guild_id: int) -> list[dict]:  # pragma: no cover
-    """Live "who's in VC right now" for a guild: each voice channel that has
-    members, with the occupants. Reads the live guild (voice state isn't
-    mirrored into SQLite), so it's always accurate even across bot restarts.
-    """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return []
-    out: list[dict] = []
-    for ch in guild.voice_channels:
-        members = [
-            {
-                "user_id": str(m.id),
-                "display_name": m.display_name,
-                "self_mute": bool(m.voice and m.voice.self_mute),
-                "self_deaf": bool(m.voice and m.voice.self_deaf),
-                "streaming": bool(m.voice and m.voice.self_stream),
-            }
-            for m in ch.members
-        ]
-        if members:
-            out.append({
-                "channel_id": str(ch.id),
-                "channel_name": ch.name,
-                "members": members,
-            })
-    return out
-
-
-def _invite_channel(guild: "discord.Guild"):
-    """Pick a channel to mint an invite from: the system channel if usable,
-    else the first text channel the bot can invite into."""
-    me = guild.me
-    sysc = guild.system_channel
-    if sysc is not None and (
-        me is None or sysc.permissions_for(me).create_instant_invite
-    ):
-        return sysc
-    for ch in guild.text_channels:
-        if me is None or ch.permissions_for(me).create_instant_invite:
-            return ch
-    return None
-
-
-async def _webui_invite_user(
-    guild_id: int, user_id: int, channel_id: int | None, actor_name: str,
-) -> dict:  # pragma: no cover
-    """Create an invite for ``guild_id`` and try to DM it to ``user_id``.
-
-    Discord can't force-add a user by ID (that needs their OAuth consent), so we
-    mint an invite link and attempt to DM it. The link is always returned so the
-    operator can share it manually if the DM can't be delivered (closed DMs / no
-    shared server). Audited as ``invite_create``.
-    """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-
-    channel = None
-    if channel_id is not None:
-        channel = guild.get_channel(channel_id)
-        if channel is None or not hasattr(channel, "create_invite"):
-            return {"ok": False, "error": "Invite channel not found."}
-    else:
-        channel = _invite_channel(guild)
-    if channel is None:
-        return {
-            "ok": False,
-            "error": "No channel I can create an invite in (need the "
-                     "Create Invite permission).",
-        }
-
-    try:
-        invite = await channel.create_invite(
-            max_age=7 * 24 * 3600, max_uses=1, unique=True,
-            reason=f"Dashboard invite by {actor_name}",
-        )
-    except discord.Forbidden:
-        return {"ok": False, "error": "I lack permission to create invites here."}
-    except discord.HTTPException as exc:
-        return {"ok": False, "error": f"Discord rejected the invite: {exc}"}
-
-    dmed = False
-    dm_error = None
-    try:
-        user = bot.get_user(user_id) or await bot.fetch_user(user_id)
-    except (discord.NotFound, discord.HTTPException):
-        user = None
-        dm_error = "No Discord user with that ID."
-    if user is not None:
-        try:
-            await user.send(
-                f"You've been invited to **{guild.name}**: {invite.url}"
-            )
-            dmed = True
-        except discord.Forbidden:
-            dm_error = "Their DMs are closed, or we share no server yet."
-        except discord.HTTPException as exc:
-            dm_error = f"DM failed: {exc}"
-
-    subject_name = None
-    if user is not None:
-        subject_name = getattr(user, "display_name", None) or user.name
-    db.add_audit(
-        guild_id, "member", "invite_create",
-        actor_name=actor_name,
-        subject_id=user_id, subject_name=subject_name,
-        detail=(
-            f"invite {invite.url} for #{getattr(channel, 'name', channel_id)}"
-            + (" (DM sent)" if dmed else " (link only)")
-        ),
-    )
-    return {"ok": True, "link": invite.url, "dmed": dmed, "error": dm_error}
-
-
-def _announce_channel(guild: "discord.Guild"):  # pragma: no cover - discord runtime
-    """Pick a public channel to post a blacklist notice in: a configured gym
-    channel if one is in this guild, else the system channel, else the first text
-    channel the bot can send in."""
-    me = guild.me
-
-    def _sendable(ch) -> bool:
-        return ch is not None and (
-            me is None or ch.permissions_for(me).send_messages
-        )
-
-    for cid in GYM_CHANNEL_IDS:
-        ch = guild.get_channel(cid)
-        if ch is not None and _sendable(ch):
-            return ch
-    if _sendable(guild.system_channel):
-        return guild.system_channel
-    for ch in guild.text_channels:
-        if _sendable(ch):
-            return ch
-    return None
-
-
-async def _webui_announce_blacklist(
-    guild_id: int, user_id: int, reason: str | None, actor_name: str,
-) -> dict:  # pragma: no cover - discord runtime
-    """Post a public message pinging a just-blacklisted user with the reason, so
-    the action is visible to the server. Only the target user is mentionable
-    (everyone/role pings are disabled regardless of the reason text). Returns
-    ``{ok, error, channel}``.
-    """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    channel = _announce_channel(guild)
-    if channel is None:
-        return {"ok": False, "error": "No channel I can post in."}
-    reason_txt = (reason or "").strip() or "No reason given."
-    try:
-        await channel.send(
-            f"🚫 <@{user_id}> has been blacklisted — they can no longer log "
-            f"anything to the bot.\n**Reason:** {reason_txt}",
-            allowed_mentions=discord.AllowedMentions(
-                everyone=False, roles=False,
-                users=[discord.Object(id=user_id)],
-            ),
-        )
-    except discord.Forbidden:
-        return {"ok": False, "error": "I lack permission to post there."}
-    except discord.HTTPException as exc:
-        return {"ok": False, "error": f"Discord rejected the message: {exc}"}
-    return {"ok": True, "channel": getattr(channel, "name", str(channel))}
-
-
-def _role_forbidden_reason(guild: "discord.Guild", role) -> str:  # pragma: no cover
-    """Explain *why* Discord refused a role change, in operator-actionable terms.
-
-    The usual culprit isn't a missing permission but role hierarchy: a bot can
-    only manage roles positioned **below its own highest role** — and crucially
-    **Administrator does NOT bypass this**. So an admin bot still can't grant a
-    role that sits at or above its own role in Server Settings → Roles.
-    """
-    me = guild.me
-    if me is not None and not (
-        me.guild_permissions.manage_roles or me.guild_permissions.administrator
-    ):
-        return "I don't have the Manage Roles permission in this server."
-    if getattr(role, "managed", False):
-        return (
-            f"“{role.name}” is managed by an integration, bot, or "
-            "Server Boost, so it can't be assigned manually."
-        )
-    if me is not None and role >= me.top_role:
-        return (
-            f"“{role.name}” is at or above my own highest role "
-            f"(“{me.top_role.name}”). Discord won't let me manage it "
-            "even with Administrator. In Server Settings → Roles, drag my "
-            "role above it, then try again."
-        )
-    return (
-        "Discord refused the change — this is almost always role hierarchy. "
-        "Make sure my role is dragged above the target role in Server Settings "
-        "→ Roles (Administrator doesn't override this)."
-    )
-
-
-async def _webui_set_member_role(
-    guild_id: int, user_id: int, role_id: int, add: bool, actor_name: str,
-) -> dict:  # pragma: no cover
-    """Add or remove one role on a guild member (dashboard role editor).
-
-    Members only — the user must already be in the guild. Discord enforces role
-    hierarchy at apply time (a role at/above the bot's top role is refused even
-    with Administrator), surfaced here as a specific, actionable error. Audited
-    as ``role_add`` / ``role_remove``.
-    """
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    role = guild.get_role(role_id)
-    if role is None:
-        return {"ok": False, "error": "Role not found."}
-    if role.is_default():
-        return {"ok": False, "error": "Can't assign the @everyone role."}
-
-    member = guild.get_member(user_id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user_id)
-        except (discord.NotFound, discord.HTTPException):
-            return {"ok": False, "error": "That user isn't a member of this server."}
-
-    try:
-        if add:
-            await member.add_roles(role, reason=f"Dashboard by {actor_name}")
-        else:
-            await member.remove_roles(role, reason=f"Dashboard by {actor_name}")
-    except discord.Forbidden:
-        me = guild.me
-        LOG.warning(
-            "Role change forbidden: role '%s' pos=%s, bot top role '%s' pos=%s, "
-            "manage_roles=%s admin=%s managed=%s",
-            role.name, role.position,
-            me.top_role.name if me else "?",
-            me.top_role.position if me else "?",
-            me.guild_permissions.manage_roles if me else "?",
-            me.guild_permissions.administrator if me else "?",
-            getattr(role, "managed", False),
-        )
-        return {"ok": False, "error": _role_forbidden_reason(guild, role)}
-    except discord.HTTPException as exc:
-        return {"ok": False, "error": f"Discord rejected the change: {exc}"}
-
-    # Mirror into SQLite immediately so the dashboard reflects it without waiting
-    # for the gateway event, and audit under the web operator.
-    db.set_member_roles(
-        guild_id, user_id,
-        [r.id for r in member.roles if not r.is_default()],
-    )
-    db.add_audit(
-        guild_id, "role", "role_add" if add else "role_remove",
-        actor_name=actor_name,
-        subject_id=user_id, subject_name=_member_display(member),
-        detail=(
-            f"{'gained' if add else 'lost'} role {role.name} (by {actor_name})"
-        ),
-    )
-    return {"ok": True}
-
-
-async def _webui_resolve_member(guild, user_id):  # pragma: no cover
-    """get_member with a live fetch_member fallback for a sparse cache."""
-    member = guild.get_member(user_id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(user_id)
-        except (discord.NotFound, discord.HTTPException):
-            member = None
-    return member
-
-
-def _bot_can_moderate(guild: "discord.Guild", member: "discord.Member") -> bool:
-    """Whether the bot could currently time-out / un-time-out ``member``.
-
-    Mirrors Discord's rules: needs Moderate Members, must outrank the target by
-    role position, and can't act on the guild owner. Best-effort — the action
-    itself still handles a Forbidden gracefully.
-    """
-    me = guild.me
-    if me is None or not me.guild_permissions.moderate_members:
-        return False
-    if guild.owner_id == member.id:
-        return False
-    return me.top_role > member.top_role
-
-
-async def _webui_member_moderation(guild_id: int, user_id: int) -> dict:  # pragma: no cover
-    """Live moderation state for a member: any active timeout, whether the bot
-    can act on it, and whether the member is on the auto un-timeout protected
-    list. Read from the cache so the dashboard can show/hide the "Remove
-    timeout" control and the protection toggle accurately."""
-    protected = db.auto_untimeout_is_protected(guild_id, user_id)
-    base = {
-        "ok": True,
-        "auto_untimeout_available": AUTO_UNTIMEOUT,
-        "auto_untimeout": protected,
-    }
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    member = await _webui_resolve_member(guild, user_id)
-    if member is None:
-        return {
-            **base, "timed_out_until": None, "timed_out": False,
-            "can_moderate": False,
-        }
-    until = member.timed_out_until
-    active = until is not None and until > datetime.now(timezone.utc)
-    return {
-        **base,
-        "timed_out_until": until.isoformat() if until else None,
-        "timed_out": active,
-        "can_moderate": _bot_can_moderate(guild, member),
-    }
-
-
-async def _webui_set_auto_untimeout(
-    guild_id: int, user_id: int, enable: bool, actor_name: str,
-) -> dict:  # pragma: no cover
-    """Add/remove a member from the auto un-timeout protected list (the
-    dashboard's per-member Moderation toggle). Audited as
-    ``auto_untimeout_enable`` / ``auto_untimeout_disable``."""
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    member = await _webui_resolve_member(guild, user_id)
-    subject_name = _member_display(member) if member else str(user_id)
-    if enable:
-        changed = db.auto_untimeout_add(guild_id, user_id, added_by=actor_name)
-        if changed:
-            db.add_audit(
-                guild_id, "member", "auto_untimeout_enable",
-                actor_name=actor_name,
-                subject_id=user_id, subject_name=subject_name,
-                detail=f"auto un-timeout protection enabled (by {actor_name})",
-            )
-        return {"ok": True, "protected": True, "changed": changed}
-    changed = db.auto_untimeout_remove(guild_id, user_id)
-    if changed:
-        db.add_audit(
-            guild_id, "member", "auto_untimeout_disable",
-            actor_name=actor_name,
-            subject_id=user_id, subject_name=subject_name,
-            detail=f"auto un-timeout protection disabled (by {actor_name})",
-        )
-    return {"ok": True, "protected": False, "changed": changed}
-
-
-async def _webui_remove_timeout(
-    guild_id: int, user_id: int, actor_name: str,
-) -> dict:  # pragma: no cover
-    """Clear a member's timeout (the dashboard's "Remove timeout" button).
-
-    Requires the bot to have Moderate Members and to outrank the member;
-    Discord enforces both, surfaced here as an error. Audited as
-    ``timeout_remove``."""
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    member = await _webui_resolve_member(guild, user_id)
-    if member is None:
-        return {"ok": False, "error": "That user isn't a member of this server."}
-
-    until = member.timed_out_until
-    if until is None or until <= datetime.now(timezone.utc):
-        return {"ok": True, "changed": False, "error": "Member isn't timed out."}
-
-    try:
-        await member.timeout(None, reason=f"Dashboard by {actor_name}")
-    except discord.Forbidden:
-        return {
-            "ok": False,
-            "error": "I can't moderate that member — I need Moderate Members "
-                     "and a higher role than them.",
-        }
-    except discord.HTTPException as exc:
-        return {"ok": False, "error": f"Discord rejected the change: {exc}"}
-
-    db.add_audit(
-        guild_id, "member", "timeout_remove",
-        actor_name=actor_name,
-        subject_id=user_id, subject_name=_member_display(member),
-        detail=f"timeout removed (by {actor_name})",
-    )
-    return {"ok": True, "changed": True}
-
-
-async def _webui_presence_track(
-    guild_id: int, user_id: int, start: bool, actor_name: str,
-) -> dict:  # pragma: no cover
-    """Start or stop presence/activity tracking for a member from the dashboard.
-
-    Mirrors the owner-only ``/track start`` and ``/track stop`` slash commands:
-    refuses bots, seeds an initial snapshot on start so the activity view has
-    something to show immediately, and audits the change. Requires
-    ``ENABLE_PRESENCE_TRACKING`` (the dashboard hides the control otherwise, but
-    we re-check here in case it's toggled off after a page load)."""
-    if not ENABLE_PRESENCE_TRACKING:
-        return {
-            "ok": False,
-            "error": "Presence tracking is disabled — set "
-                     "ENABLE_PRESENCE_TRACKING=true and enable the Presence "
-                     "intent, then restart the bot.",
-        }
-    guild = bot.get_guild(guild_id)
-    if guild is None:
-        return {"ok": False, "error": "Server not found or bot not in it."}
-    member = await _webui_resolve_member(guild, user_id)
-    if member is None:
-        return {"ok": False, "error": "That user isn't a member of this server."}
-    if member.bot:
-        return {"ok": False, "error": "I won't track other bots."}
-
-    if start:
-        inserted = db.presence_track_add(guild_id, user_id, started_by=0)
-        # Seed status + current activity so the activity view isn't blank until
-        # the next gateway transition.
-        try:
-            _seed_presence_snapshot(guild_id, member)
-        except Exception:
-            LOG.exception("Failed to seed initial presence snapshot (dashboard)")
-        if inserted:
-            db.add_audit(
-                guild_id, "member", "presence_track_start",
-                actor_name=actor_name,
-                subject_id=user_id, subject_name=_member_display(member),
-                detail=f"presence tracking started (by {actor_name})",
-            )
-        return {"ok": True, "tracked": True, "changed": inserted}
-
-    removed = db.presence_track_remove(guild_id, user_id)
-    if removed:
-        db.add_audit(
-            guild_id, "member", "presence_track_stop",
-            actor_name=actor_name,
-            subject_id=user_id, subject_name=_member_display(member),
-            detail=f"presence tracking stopped (by {actor_name})",
-        )
-    return {"ok": True, "tracked": False, "changed": removed}
-
-
-def _can_read_audit_log(guild: "discord.Guild") -> bool:
-    """Whether we'll get an ``on_audit_log_entry_create`` for changes in this
-    guild — i.e. the bot has the View Audit Log permission. When True, role and
-    nickname changes are audited from that event instead (so they include the
-    actor who made the change); ``on_member_update`` only mirrors state. When
-    False we fall back to auditing here, without an actor.
-    """
-    me = guild.me
-    return bool(me and guild.me.guild_permissions.view_audit_log)
-
-
-async def _maybe_auto_untimeout(
-    before: "discord.Member", after: "discord.Member",
-) -> None:  # pragma: no cover - discord runtime
-    """If a *protected* member just became (or had extended) an active timeout,
-    clear it.
-
-    Fires on the not-timed-out → timed-out transition (and on a re-applied /
-    extended timeout, since the ``until`` value changes). Our own clearing makes
-    the next update timed-out → none, which this skips. Only members on the
-    guild's per-user protected list (managed from the dashboard's Moderation
-    panel) are acted on. Best-effort: a missing permission or a target we don't
-    outrank is recorded, not raised.
-    """
-    if not AUTO_UNTIMEOUT:
-        return
-    before_until = before.timed_out_until
-    after_until = after.timed_out_until
-    now = datetime.now(timezone.utc)
-    # Only act when there's an active timeout whose value just changed — this
-    # ignores our own removal (after_until becomes None) and timeouts that have
-    # already expired.
-    if after_until is None or after_until <= now or after_until == before_until:
-        return
-    guild = after.guild
-    # Per-user opt-in: only auto-remove timeouts for protected members.
-    if not db.auto_untimeout_is_protected(guild.id, after.id):
-        return
-    name = _member_display(after)
-    if not _bot_can_moderate(guild, after):
-        db.add_audit(
-            guild.id, "member", "timeout_auto_skip",
-            subject_id=after.id, subject_name=name,
-            detail="timeout detected but I can't moderate this member "
-                   "(need Moderate Members + a higher role)",
-        )
-        return
-    try:
-        await after.timeout(None, reason="Auto un-timeout")
-    except discord.Forbidden:
-        db.add_audit(
-            guild.id, "member", "timeout_auto_skip",
-            subject_id=after.id, subject_name=name,
-            detail="couldn't auto-remove timeout — Discord refused (permissions)",
-        )
-        return
-    except discord.HTTPException as exc:
-        LOG.warning("Auto un-timeout failed for %s: %s", after.id, exc)
-        return
-    LOG.info("Auto-removed timeout on %s in guild %s", after.id, guild.id)
-    db.add_audit(
-        guild.id, "member", "timeout_auto_removed",
-        subject_id=after.id, subject_name=name,
-        detail="timeout auto-removed (auto un-timeout)",
-    )
-
-
 @app_commands.command(
     name="strava_link",
     description="Link your Strava account so your new workouts post to the feed.",
@@ -16103,17 +15015,18 @@ async def hevy_link_cmd(
             ephemeral=True,
         )
         return
-    except hevy_client.HevyError as exc:
+    except hevy_client.HevyError:
         await interaction.followup.send(
-            f"⚠️ Couldn't reach Hevy to verify the key: {exc}", ephemeral=True,
+            "⚠️ Couldn't verify the key with Hevy. Try again shortly.", ephemeral=True,
         )
         return
     try:
         db.hevy_link(
             interaction.user.id, gid, hevy_client.encrypt_key(api_key),
         )
-    except hevy_client.HevyUnavailable as exc:
-        await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+        _HEVY_ROUTINES.pop(interaction.user.id, None)
+    except hevy_client.HevyUnavailable:
+        await interaction.followup.send("⚠️ Couldn't store the key securely.", ephemeral=True)
         return
     feed = (
         f" New workouts will import as lifts and post to <#{HEVY_FEED_CHANNEL_ID}>."
@@ -16136,9 +15049,11 @@ async def hevy_link_cmd(
 @app_commands.allowed_installs(guilds=True, users=True)
 async def hevy_unlink_cmd(interaction: discord.Interaction) -> None:
     removed = db.hevy_unlink(interaction.user.id)
+    _HEVY_ROUTINES.pop(interaction.user.id, None)
     await interaction.response.send_message(
         "🗑️ Hevy unlinked — your encrypted API key was removed."
         if removed else "You don't have a linked Hevy account.",
+        ephemeral=True,
     )
 
 
@@ -16153,6 +15068,7 @@ async def hevy_status_cmd(interaction: discord.Interaction) -> None:
     if row is None:
         await interaction.response.send_message(
             "No Hevy account linked. Use `/hevy link` to connect one.",
+            ephemeral=True,
         )
         return
     feed = (
@@ -16172,7 +15088,7 @@ async def hevy_status_cmd(interaction: discord.Interaction) -> None:
     last = row["last_synced_at"] or "not yet"
     await interaction.response.send_message(
         f"✅ Hevy linked. Last sync: {last}.{feed}",
-        allowed_mentions=discord.AllowedMentions.none(),
+        allowed_mentions=discord.AllowedMentions.none(), ephemeral=True,
     )
 
 
@@ -16194,12 +15110,18 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
             "You haven't linked Hevy yet — see `/hevy help`.",
         )
         return
-    await interaction.response.defer(thinking=True)
+    await interaction.response.defer(thinking=True, ephemeral=True)
     result = await _hevy_sync_account(row, force_backfill=True)
-    if result.get("error") == "auth":
+    if result.get("error") in ("auth", "unreadable"):
         await interaction.followup.send(
-            "❌ Hevy rejected your API key — re-link with `/hevy link`.",
+            "❌ Your Hevy API key couldn't be used. Re-link with `/hevy link`.",
         )
+        return
+    if result.get("error") == "link_changed":
+        await interaction.followup.send("Your Hevy link changed during sync. Check `/hevy status`.")
+        return
+    if result.get("error") == "storage":
+        await interaction.followup.send("Some workouts couldn't be saved. Run `/hevy sync` again shortly.")
         return
     if result.get("error"):
         await interaction.followup.send(
@@ -16217,10 +15139,10 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
             f"✅ Already up to date — no new workouts to import.{changes}",
         )
         return
-    feed = (
-        f" A summary was posted to <#{HEVY_FEED_CHANNEL_ID}>."
-        if HEVY_FEED_CHANNEL_ID else ""
-    )
+    feed = ""
+    if HEVY_FEED_CHANNEL_ID:
+        feed = (f" A summary was posted to <#{HEVY_FEED_CHANNEL_ID}>."
+                if result.get("posted") else " The summary could not be posted to Discord.")
     prs = f", {result['prs']} new PR{'s' if result['prs'] != 1 else ''}" if result["prs"] else ""
     await interaction.followup.send(
         f"✅ Imported **{result['new']}** workout"
@@ -16432,7 +15354,7 @@ _HEVY_ROUTINES: dict[int, tuple[datetime, dict[str, dict]]] = {}
 _HEVY_ROUTINE_TTL = timedelta(hours=1)
 
 
-async def _hevy_routines(user_id: int, api_key: str) -> dict[str, dict]:
+async def _hevy_routines(user_id: int, api_key: str, linked_at: str) -> dict[str, dict]:
     """The member's routine map, refreshed at most hourly. Never raises —
     a routine label is a garnish, so a failed fetch degrades to no label."""
     now = datetime.now(timezone.utc)
@@ -16450,7 +15372,9 @@ async def _hevy_routines(user_id: int, api_key: str) -> dict[str, dict]:
         fetched = await bot.loop.run_in_executor(None, _fetch)
     except hevy_client.HevyError as exc:
         LOG.info("Hevy: routine fetch failed for %s: %s", user_id, type(exc).__name__)
-        return cached[1] if cached else {}
+        return cached[1] if cached and db.hevy_link_current(user_id, linked_at) else {}
+    if not db.hevy_link_current(user_id, linked_at):
+        return {}  # an old request must not re-populate an invalidated cache
     _HEVY_ROUTINES[user_id] = (now, fetched)
     return fetched
 
@@ -16853,56 +15777,46 @@ def _hevy_import_workout(
     against the DB **before** the insert so the comparison excludes this
     workout's own sets.
 
-    The shape stamp runs for already-imported workouts too, on purpose: it is
-    an idempotent UPDATE on the ledger row, so every poll refreshes the ~10
-    page-1 workouts — which is what backfills routine-usage data for accounts
-    linked before the shape columns existed, with no one-shot migration. It
-    also runs *before* the lift insert but can never fail the import: a shape
-    is bookkeeping, lifts are the product."""
+    A legacy import can learn its missing shape from the list. An edit to
+    already-linked lifts must go through the events sync before its version
+    can be marked applied."""
     wid = str(workout.get("id") or "")
     if not wid:
         return None
-    # Pure and total over junk payloads — safe to compute before the claim.
+    ledger = db.hevy_get_import(user_id, wid)
+    if ledger:
+        if ledger["retracted_at"] is not None:
+            return None
+        if (HEVY_EDIT_SYNC and ledger["lifts_linked"] is not None
+                and ledger["updated_at"] != workout.get("updated_at")):
+            # This list arrives before /workouts/events. Replacing the stamp
+            # here would make the actual edit look like an already-applied one.
+            return None
     summary = hevy_client.summarize_workout(workout)
 
     def _stamp() -> None:
         try:
-            db.hevy_record_shape(
-                user_id, wid,
-                summary.get("routine_id"), summary.get("title"),
-                summary.get("start_time"), summary.get("updated_at"),
-            )
+            shape = (summary.get("routine_id"), summary.get("title"),
+                     summary.get("start_time"), summary.get("updated_at"))
+            if not ledger or shape != (ledger["routine_id"], ledger["title"],
+                                       ledger["started_at"], ledger["updated_at"]):
+                db.hevy_record_shape(user_id, wid, *shape)
             hevy_stats.record(db, user_id, wid, summary)
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Hevy: failed to stamp shape for %s", wid)
 
-    if db.hevy_workout_imported(user_id, wid):
+    if ledger:
         _stamp()  # self-heal / backfill the ledger row's shape
         return None
-    if not db.hevy_mark_workout(user_id, wid):
-        return None  # raced with another poll
-    _stamp()
     lifts = hevy_client.workout_to_lifts(
         workout, templates, db.hevy_equipment_overrides(),
     )
     prs = _hevy_prs(user_id, lifts)
     when = _parse_hevy_time(workout.get("start_time"))
-    linked = 0
-    if lifts:
-        try:
-            linked = db.add_lifts(
-                guild_id=guild_id, user_id=user_id, username=username,
-                lifts=lifts, logged_at=when, hevy_workout_id=wid,
-            )
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception("Hevy: failed to import workout %s", wid)
-    try:
-        # 0 is a real value (a cardio session imports no weighted set) and is
-        # what admits the workout to the events sync; NULL marks the legacy
-        # imports whose rows can never be identified.
-        db.hevy_record_import(user_id, wid, linked)
-    except Exception:  # pragma: no cover - defensive
-        LOG.exception("Hevy: failed to record link count for %s", wid)
+    fresh = db.hevy_import_lifts(user_id, wid, guild_id, username, lifts, when)
+    _stamp()
+    if not fresh:
+        return None
     return {
         "summary": summary,
         "lifts": lifts, "prs": prs, "when": when,
@@ -17032,7 +15946,7 @@ async def _hevy_apply_event(
             user_id, wid, at=datetime.now(timezone.utc),
         )
         if not deleted:
-            return "unchanged", None
+            return "retracted", None
         after = db.bests_for_equipment(user_id, equips, hevy_only=True)
         lines = _hevy_best_change_lines(before, after)
         return "retracted", _hevy_change_embed(
@@ -17046,8 +15960,13 @@ async def _hevy_apply_event(
     workout = event["workout"] or {}
     stored_stamp = ledger["updated_at"] if "updated_at" in ledger.keys() else None
     new_stamp = workout.get("updated_at") or event.get("at")
-    if stored_stamp and new_stamp and stored_stamp == new_stamp:
-        return "unchanged", None
+    if stored_stamp and new_stamp:
+        stored_time, incoming = _parse_hevy_time(stored_stamp), _parse_hevy_time(new_stamp)
+        if stored_stamp == new_stamp or (stored_time and incoming and incoming <= stored_time):
+            return "unchanged", None
+    if not isinstance(workout.get("exercises"), list):
+        # An incomplete response must not replace valid lifts with zero rows.
+        raise hevy_client.HevyError("Incomplete Hevy workout edit.")
 
     prov_guild, old_equips, actual_rows = db.hevy_lift_provenance(user_id, wid)
     if actual_rows != int(linked):
@@ -17129,6 +16048,8 @@ async def _hevy_backfill_shapes(account_row, api_key: str) -> int:
         except hevy_client.HevyError as exc:
             LOG.info("Hevy: shape backfill fetch failed for %s: %s", user_id, type(exc).__name__)
             return filled  # transient — retry next poll
+        if not db.hevy_link_current(user_id, account_row["linked_at"]):
+            return filled
         if workout is None:
             db.hevy_mark_gone(user_id, wid)  # deleted in Hevy: stop asking
             continue
@@ -17197,6 +16118,8 @@ async def _hevy_deep_backfill(
         except hevy_client.HevyError as exc:
             LOG.info("Hevy: deep walk fetch failed for %s: %s", user_id, type(exc).__name__)
             return imported_this_pass  # cursor unmoved — retry next poll
+        if not db.hevy_link_current(user_id, row["linked_at"]):
+            return imported_this_pass
         fresh = 0
         for workout in workouts:
             r = _hevy_import_workout(
@@ -17214,9 +16137,12 @@ async def _hevy_deep_backfill(
         # Reached the end. Pagination may have shifted mid-walk, so trust the
         # count, not the page number: one re-walk from page 1 if short.
         try:
-            expected = int(hevy_client.verify_key(api_key).get("count", 0))
+            info = await bot.loop.run_in_executor(None, lambda: hevy_client.verify_key(api_key))
+            expected = int(info.get("count", 0))
         except hevy_client.HevyError:
             expected = 0
+        if not db.hevy_link_current(user_id, row["linked_at"]):
+            return imported_this_pass
         have = db.hevy_imported_count(user_id)
         if expected and have < expected and not rewalking:
             LOG.info(
@@ -17291,6 +16217,8 @@ async def _hevy_drain_events(
         LOG.info("Hevy: events fetch failed for %s: %s", user_id, type(exc).__name__)
         return result  # cursor untouched — the next poll retries
 
+    if not db.hevy_link_current(user_id, account_row["linked_at"]):
+        return result
     events = [
         e for e in (hevy_client.parse_workout_event(ev) for ev in raw_events)
         if e is not None
@@ -17304,19 +16232,20 @@ async def _hevy_drain_events(
             outcome, notice = await _hevy_apply_event(
                 account_row, event, templates, username,
             )
-        except Exception:  # pragma: no cover - defensive
-            LOG.exception(
-                "Hevy: failed to apply a %s event for %s",
-                event.get("kind"), user_id,
-            )
-            continue
+        except Exception as exc:
+            LOG.warning("Hevy: %s event failed for %s (%s). Retrying next poll.",
+                        event["kind"], user_id, type(exc).__name__)
+            # Stop in chronological order. A later event advancing the cursor
+            # would drop this edit permanently. Prior edits are idempotent.
+            return result
         if at is not None:
             times.append(at)
         if outcome == "replaced":
             result["replaced"] += 1
         elif outcome == "retracted":
             result["retracted"] += 1
-        if notice is not None:
+        if (notice is not None and HEVY_FEED_CHANNEL_ID
+                and db.hevy_posted_in(user_id, event["workout_id"], HEVY_FEED_CHANNEL_ID)):
             result["notices"].append(notice)
 
     new_cursor = _hevy_events_next_cursor(since, times, capped, sync_started)
@@ -17336,15 +16265,27 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     (e.g. the manual ``/hevy sync`` command)."""
     result = {
         "new": 0, "lifts": 0, "volume_kg": 0, "prs": 0, "backfill": False,
-        "edited": 0, "retracted": 0, "deep_imported": 0,
+        "edited": 0, "retracted": 0, "deep_imported": 0, "posted": False,
     }
     user_id = int(row["user_id"])
     guild_id = int(row["guild_id"])
+
+    def current() -> bool:
+        # A link may be removed or replaced while this account is waiting
+        # for its turn in the poll, a network request or a Discord send.
+        if db.hevy_link_current(user_id, row["linked_at"]):
+            return True
+        result["error"] = "link_changed"
+        return False
+
+    if not current():
+        return result
     try:
         api_key = hevy_client.decrypt_key(row["api_key_enc"])
     except hevy_client.HevyError:
         LOG.warning("Hevy: unreadable API key for user %s — skipping", user_id)
         hevy_feed.sync_issue(db, user_id, "unreadable")
+        result["error"] = "unreadable"
         return result
 
     sync_started = datetime.now(timezone.utc)
@@ -17365,20 +16306,27 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     try:
         workouts = await bot.loop.run_in_executor(None, _fetch)
     except hevy_client.HevyAuthError:
+        if not current():
+            return result
         LOG.warning("Hevy: API key for user %s was rejected (revoked?)", user_id)
         result["error"] = "auth"
         hevy_feed.sync_issue(db, user_id, "auth")
         return result
     except hevy_client.HevyError as exc:
+        if not current():
+            return result
         LOG.info("Hevy: fetch failed for user %s: %s", user_id, type(exc).__name__)
         hevy_feed.sync_issue(db, user_id, "fetch")
         result["error"] = "fetch"
         return result
 
+    if not current():
+        return result
     username = await _integration_display_name(guild_id, user_id)
-    feed_channel = (
-        bot.get_channel(HEVY_FEED_CHANNEL_ID) if HEVY_FEED_CHANNEL_ID else None
-    )
+    if not current():
+        return result
+    feed_id = HEVY_FEED_CHANNEL_ID
+    feed_channel = bot.get_channel(feed_id) if feed_id else None
 
     # The workout payload never says whose it is, so the profile comes from a
     # separate endpoint. Only worth a call when there is something to post.
@@ -17399,7 +16347,10 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             info = await bot.loop.run_in_executor(None, _profile)
         except hevy_client.HevyError as exc:
             LOG.info("Hevy: profile fetch failed for %s: %s", user_id, type(exc).__name__)
-        else:
+            info = None
+        if not current():
+            return result
+        if info:
             db.hevy_set_profile(user_id, info.get("name"), info.get("url"))
             profile_url = info.get("url") or None
 
@@ -17410,11 +16361,18 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     # added load, and that has to be right at the moment the Lift is written.
     templates = await _hevy_templates(api_key)
 
+    if not current():
+        return result
     imported: list[dict] = []
     for workout in reversed(workouts):
-        r = _hevy_import_workout(
-            user_id, guild_id, username, workout, templates,
-        )
+        try:
+            r = _hevy_import_workout(
+                user_id, guild_id, username, workout, templates,
+            )
+        except sqlite3.Error as exc:
+            LOG.warning("Hevy: local import failed for %s (%s).", user_id, type(exc).__name__)
+            result["error"] = "storage"
+            continue
         if r is not None:
             imported.append(r)
 
@@ -17423,7 +16381,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     result["volume_kg"] = sum(r["summary"]["volume_kg"] for r in imported)
     result["prs"] = sum(len(r["prs"]) for r in imported)
 
-    if feed_channel is not None and imported:
+    if feed_channel is not None and imported and feed_id == HEVY_FEED_CHANNEL_ID:
         if backfill:
             # One summary instead of up to 50 individual embeds.
             starts = [r["summary"].get("start_time") for r in imported]
@@ -17434,7 +16392,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
                 "first": min(starts) if starts else None,
                 "last": max(starts) if starts else None,
             }
-            await hevy_feed.deliver(
+            result["posted"] = await hevy_feed.deliver(
                 db, feed_channel, user_id, "backfill", _hevy_backfill_embed(username, stats),
             )
         else:
@@ -17442,7 +16400,9 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             # no lifts. A calisthenics or treadmill session has no weighted set
             # to import, and skipping it made the workout vanish silently — it
             # was marked imported, so nothing would ever post it again.
-            routines = await _hevy_routines(user_id, api_key)
+            routines = await _hevy_routines(user_id, api_key, row["linked_at"])
+            if not current():
+                return result
             # Fetched after the import loop, so it already counts what we are
             # about to post. Imports run oldest-first, so the last one is the
             # member's newest workout and takes the total; the ones before it
@@ -17451,6 +16411,10 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             # alternative is not numbering anything.)
             total = await _hevy_workout_total(api_key)
             for offset, r in enumerate(imported):
+                if not current():
+                    return result
+                if feed_id != HEVY_FEED_CHANNEL_ID:
+                    break
                 number = None
                 if total is not None:
                     number = total - (len(imported) - 1 - offset)
@@ -17465,6 +16429,8 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
                 # A non-owner summary becomes eligible only after a recorded post.
                 hevy_stats.record(db, user_id, r["summary"].get("id"), r["summary"])
 
+    if result.get("error") == "storage" or not current():
+        return result
     # Apply Hevy-side edits and deletions since the cursor. AFTER the import
     # loop, so a brand-new workout (which also arrives as an "updated" event
     # with updated_at == created_at) is already in the ledger and short-circuits
@@ -17480,8 +16446,14 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     result["retracted"] = drained["retracted"]
     if feed_channel is not None:
         for notice in drained["notices"]:
+            if not current():
+                return result
+            if feed_id != HEVY_FEED_CHANNEL_ID:
+                break
             await hevy_feed.deliver(db, feed_channel, user_id, "correction", notice)
 
+    if not current():
+        return result
     # Trickle-fill shapes for pre-stamping imports (a few GETs per poll until
     # every historical workout has one and /hevy routines sees full history).
     try:
@@ -17489,6 +16461,8 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: shape backfill failed for %s", user_id)
 
+    if not current():
+        return result
     # Walk the rest of their Hevy history into the lift log, a few pages per
     # poll, until the whole account is in. Trickled for the same reason as the
     # shapes; announced once at the end, never per workout.
@@ -17499,6 +16473,8 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: deep backfill failed for %s", user_id)
 
+    if not current():
+        return result
     db.hevy_mark_synced(user_id)
     if backfill:
         db.hevy_mark_backfilled(user_id)
@@ -17532,7 +16508,7 @@ async def hevy_poll() -> None:
 @hevy_poll.before_loop
 async def _hevy_poll_before() -> None:  # pragma: no cover - discord runtime
     await bot.wait_until_ready()
-    channel_id = HEVY_FEED_CHANNEL_ID  # noqa: F821 - installed by _bind_config
+    channel_id = HEVY_FEED_CHANNEL_ID
     if channel_id and bot.user and _hevy_enabled():
         try:
             found = await asyncio.wait_for(hevy_feed.recover_recent(
@@ -17543,9 +16519,19 @@ async def _hevy_poll_before() -> None:  # pragma: no cover - discord runtime
             LOG.warning("Hevy feed history unavailable (%s). Continuing with normal sync.", type(exc).__name__)
 
 
+async def _hevy_shared_lookup(interaction, member) -> bool:
+    """Keep another member's workout in the same audience as its original post."""
+    if not HEVY_FEED_CHANNEL_ID or interaction.channel_id != HEVY_FEED_CHANNEL_ID:
+        await interaction.response.send_message(
+            "Look up other members' shared workouts in the Hevy feed.", ephemeral=True,
+        )
+        return False
+    return not await _deny_invisible_target(interaction, member)
+
+
 @hevy_group.command(
     name="recent",
-    description="Show the most recent Hevy workout (yours, or another member's).",
+    description="Show your latest Hevy workout or another member's latest workout shared in this feed.",
 )
 @app_commands.describe(member="Whose latest workout to show. Defaults to you.")
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -17555,89 +16541,64 @@ async def hevy_recent_cmd(
     member: discord.Member | None = None,
 ) -> None:
     if not _hevy_enabled():
-        await interaction.response.send_message(
-            "Hevy integration isn't available right now.",
-        )
+        await interaction.response.send_message("Hevy integration isn't available right now.")
         return
     target = member or interaction.user
-    if await _deny_invisible_target(interaction, target):
+    if target.id != interaction.user.id:
+        if not await _hevy_shared_lookup(interaction, target):
+            return
+        # A freshly fetched workout could contain private edits, notes or a
+        # new routine. Reuse only the original bot-authored feed card.
+        channel = interaction.channel
+        mid = db.hevy_last_shared_message(target.id, interaction.channel_id)
+        if not mid or not channel:
+            await interaction.response.send_message("No shared workout found here.", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            original = await channel.fetch_message(mid)
+        except discord.HTTPException:
+            original = None
+        if (original is None or original.author.id != bot.user.id or original.webhook_id
+                or len(original.embeds) != 1 or interaction.channel_id != HEVY_FEED_CHANNEL_ID
+                or db.hevy_last_shared_message(target.id, interaction.channel_id) != mid):
+            await interaction.followup.send("That workout post is no longer available.")
+            return
+        await interaction.followup.send(
+            embed=original.embeds[0], allowed_mentions=discord.AllowedMentions.none(),
+        )
         return
+
     row = db.hevy_get(target.id)
     if row is None:
-        msg = (
-            "You haven't linked Hevy yet — see `/hevy help`."
-            if target.id == interaction.user.id
-            else f"{target.mention} hasn't linked a Hevy account."
-        )
         await interaction.response.send_message(
-            msg, allowed_mentions=discord.AllowedMentions.none(),
+            "You haven't linked Hevy yet — see `/hevy help`.", ephemeral=True,
         )
         return
-
     await interaction.response.defer(thinking=True)
-
-    def _fetch() -> "dict | None | str":
-        try:
-            api_key = hevy_client.decrypt_key(row["api_key_enc"])
-            workouts = hevy_client.fetch_workouts(api_key, page=1, page_size=1)
-            return workouts[0] if workouts else None
-        except hevy_client.HevyAuthError:
-            return "auth"
-        except hevy_client.HevyError as exc:
-            return f"error: {exc}"
-
-    result = await bot.loop.run_in_executor(None, _fetch)
-    if isinstance(result, str):
-        if result == "auth":
-            msg = (
-                "❌ Hevy rejected your API key — re-link with `/hevy link`."
-                if target.id == interaction.user.id
-                else f"{target.display_name}'s Hevy key was rejected (they may "
-                "need to re-link)."
-            )
-        else:
-            LOG.info("Hevy recent fetch failed for %s: %s", target.id, result)
-            msg = "Couldn't reach Hevy just now — try again shortly."
-        await interaction.followup.send(
-            msg, allowed_mentions=discord.AllowedMentions.none(),
+    try:
+        api_key = hevy_client.decrypt_key(row["api_key_enc"])
+        workouts = await bot.loop.run_in_executor(
+            None, lambda: hevy_client.fetch_workouts(api_key, page=1, page_size=1),
         )
+    except (hevy_client.HevyAuthError, hevy_client.HevyUnavailable):
+        await interaction.followup.send("Your Hevy API key couldn't be used. Re-link with `/hevy link`.")
         return
-    if result is None:
-        await interaction.followup.send(
-            f"No Hevy workouts found for {target.display_name}.",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+    except hevy_client.HevyError:
+        await interaction.followup.send("Couldn't reach Hevy just now. Try again shortly.")
         return
-    summary = hevy_client.summarize_workout(result)
-    templates: dict[str, dict] = {}
-    try:
-        templates = await _hevy_templates(
-            hevy_client.decrypt_key(row["api_key_enc"]),
-        )
-    except hevy_client.HevyError:  # pragma: no cover - unreadable stored key
-        pass
-    profile_url = (
-        row["hevy_profile_url"] if "hevy_profile_url" in row.keys() else None
-    )
-    routines: dict[str, dict] = {}
-    try:
-        routines = await _hevy_routines(
-            target.id, hevy_client.decrypt_key(row["api_key_enc"]),
-        )
-    except hevy_client.HevyError:  # pragma: no cover - unreadable stored key
-        pass
-    # This command shows the member's *latest* workout, so its number is simply
-    # their lifetime total — no counting back across a batch like the feed does.
-    number = None
-    try:
-        number = await _hevy_workout_total(
-            hevy_client.decrypt_key(row["api_key_enc"]),
-        )
-    except hevy_client.HevyError:  # pragma: no cover - unreadable stored key
-        pass
+    if not workouts:
+        await interaction.followup.send("No Hevy workouts found yet.")
+        return
+    summary = hevy_client.summarize_workout(workouts[0])
+    templates = await _hevy_templates(api_key)
+    routines = await _hevy_routines(target.id, api_key, row["linked_at"])
+    number = await _hevy_workout_total(api_key)
+    if not db.hevy_link_current(target.id, row["linked_at"]):
+        await interaction.followup.send("Your Hevy link changed. Check `/hevy status`.")
+        return
     embed = _hevy_workout_embed(
-        _display_name(target), summary, None, templates, profile_url, routines,
-        number,
+        _display_name(target), summary, None, templates, row["hevy_profile_url"], routines, number,
     )
     await interaction.followup.send(
         embed=embed, allowed_mentions=discord.AllowedMentions.none(),
@@ -17763,7 +16724,7 @@ async def hevy_interval_cmd(
 
 @hevy_group.command(
     name="routines",
-    description="Which Hevy routines someone actually runs, and when they last did.",
+    description="Show your Hevy routine history or another member's workouts shared in this feed.",
 )
 @app_commands.describe(member="Whose routine usage to show. Defaults to you.")
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -17778,26 +16739,18 @@ async def hevy_routines_cmd(
         )
         return
     target = member or interaction.user
-    if await _deny_invisible_target(interaction, target):
+    own = target.id == interaction.user.id
+    if not own and not await _hevy_shared_lookup(interaction, target):
         return
-    row = db.hevy_get(target.id)
-    if row is None:
-        msg = (
-            "You haven't linked Hevy yet — see `/hevy help`."
-            if target.id == interaction.user.id
-            else f"{target.mention} hasn't linked a Hevy account."
-        )
-        await interaction.response.send_message(
-            msg, allowed_mentions=discord.AllowedMentions.none(),
-        )
+    if own and db.hevy_get(target.id) is None:
+        await interaction.response.send_message("You haven't linked Hevy yet — see `/hevy help`.",
+                                                ephemeral=True)
         return
-    usage = db.hevy_routine_usage(target.id)
+    usage = db.hevy_routine_usage(target.id, shared_in=None if own else interaction.channel_id)
     if not usage:
         await interaction.response.send_message(
-            f"No routine data recorded for {target.display_name} yet — it "
-            "accrues as workouts sync (about the last 10 are stamped each "
-            "poll).",
-            allowed_mentions=discord.AllowedMentions.none(),
+            "No routine data recorded yet." if own else "No shared workout found here.",
+            ephemeral=True,
         )
         return
 
@@ -17805,7 +16758,7 @@ async def hevy_routines_cmd(
     # stored last-workout title is the fallback for routines deleted in Hevy
     # (their UUID no longer resolves) and for a cold cache. No API call and no
     # key decrypt on this path — a leaderboard lookup shouldn't cost either.
-    cached = _HEVY_ROUTINES.get(target.id)
+    cached = _HEVY_ROUTINES.get(target.id) if own else None
     names = cached[1] if cached else {}
     lines: list[str] = []
     firsts: list[str] = []
@@ -17860,7 +16813,7 @@ async def _hevy_routine_autocomplete(
         return []
     try:
         routines = await _hevy_routines(
-            interaction.user.id, hevy_client.decrypt_key(row["api_key_enc"]),
+            interaction.user.id, hevy_client.decrypt_key(row["api_key_enc"]), row["linked_at"],
         )
     except hevy_client.HevyError:
         return []
@@ -17902,10 +16855,14 @@ async def hevy_routine_cmd(
         )
         return
     await interaction.response.defer(thinking=True)
-    api_key = hevy_client.decrypt_key(row["api_key_enc"])
+    try:
+        api_key = hevy_client.decrypt_key(row["api_key_enc"])
+    except hevy_client.HevyError:
+        await interaction.followup.send("Your Hevy API key couldn't be used. Re-link with `/hevy link`.")
+        return
 
     # The autocomplete submits a routine id; free-typed text matches on title.
-    routines = await _hevy_routines(interaction.user.id, api_key)
+    routines = await _hevy_routines(interaction.user.id, api_key, row["linked_at"])
     wanted = (name or "").strip()
     routine_id = wanted if wanted in routines else None
     if routine_id is None:
@@ -17951,6 +16908,9 @@ async def hevy_routine_cmd(
         await interaction.followup.send(
             "Hevy no longer has that routine (deleted?).",
         )
+        return
+    if not db.hevy_link_current(interaction.user.id, row["linked_at"]):
+        await interaction.followup.send("Your Hevy link changed. Check `/hevy status`.")
         return
     detail = hevy_client.summarize_routine(routine)
     info = routines.get(routine_id) or {}
@@ -20459,71 +19419,6 @@ def _record_presence_transition(
     elif before_info != after_info:
         db.activity_log_set(guild_id, after.id, after_info)
     return [a[0] for a in before_info], [a[0] for a in after_info]
-
-
-def _seed_tracked_presence_snapshots() -> None:
-    """Refresh current status/activity for tracked users visible in cache."""
-    for guild in bot.guilds:
-        for row in db.presence_track_list(guild.id):
-            member = guild.get_member(int(row["user_id"]))
-            if member is None:
-                continue
-            try:
-                _seed_presence_snapshot(guild.id, member)
-            except Exception:
-                LOG.exception(
-                    "Failed to seed tracked presence snapshot for user %s in guild %s",
-                    row["user_id"], guild.id,
-                )
-
-
-def _seed_voice_state_snapshots() -> None:  # pragma: no cover - discord runtime
-    """Reconcile logged voice state against reality for anyone in a call now.
-
-    Voice tracking is transition-based, so a restart can leave the log stale: a
-    member may have joined, muted, or unmuted while the bot was down. On_ready
-    we walk every occupied voice channel and, for each member, replay their
-    recent events (app.voicetime, no live flags = the log's own view) and
-    compare it to what Discord reports live. We write only the corrective
-    transitions needed to make them match — a 'join' when the log lost the
-    session entirely, and a mute/deafen toggle when the raw signal drifted.
-    Mirrors _seed_tracked_presence_snapshots. No-op when nothing diverged.
-    """
-    now = datetime.now(timezone.utc)
-    since = now - timedelta(days=1)  # carry-in reaches further back than this
-    for guild in bot.guilds:
-        for ch in guild.voice_channels:
-            for m in ch.members:
-                try:
-                    rows = db.voice_events_for(guild.id, m.id, since=since, until=now)
-                    summary = summarize_voice(
-                        [(r["event"], r["at"]) for r in rows], since, now,
-                    )
-                    live_muted = bool(m.voice and (m.voice.self_mute or m.voice.mute))
-                    live_deaf = bool(m.voice and (m.voice.self_deaf or m.voice.deaf))
-                    log_muted = summary.muted_now
-                    log_deaf = summary.deafened_now
-
-                    def _log(event: str) -> None:
-                        db.voice_log_event(
-                            guild.id, m.id, event,
-                            channel_id=ch.id, channel_name=ch.name,
-                        )
-
-                    if not summary.in_call_now:
-                        # Log lost the session (joined during downtime / purged
-                        # history). Re-anchor; a join resets mute/deafen state.
-                        _log("join")
-                        log_muted = log_deaf = False
-                    if live_muted != log_muted:
-                        _log("mute_on" if live_muted else "mute_off")
-                    if live_deaf != log_deaf:
-                        _log("deaf_on" if live_deaf else "deaf_off")
-                except Exception:
-                    LOG.exception(
-                        "Failed to seed voice snapshot for user %s in guild %s",
-                        m.id, guild.id,
-                    )
 
 
 track_group = app_commands.Group(

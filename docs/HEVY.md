@@ -32,6 +32,8 @@ accounts. Those members can still use their own `/hevy` commands.
 2. Supply a Discord bot token through the dashboard or `DISCORD_TOKEN`. Leave
    `HEVY_DISABLED=0`. The worker needs the guilds intent only. For a feed,
    allow the bot to view the channel, send messages and embed links.
+   **Read Message History** lets it recover previous posts and show
+   a member's existing workout card on request.
 3. Set `HEVY_FEED_CHANNEL_ID` to the target channel's numeric ID. With no
    channel configured the bridge imports workouts without automatic posts.
    Hevy commands invoked in a server can still show workout details there.
@@ -77,8 +79,8 @@ import records, cached totals and receipts.
 | --- | --- |
 | `/hevy link` | Verify and save your Hevy API key. |
 | `/hevy status` | Show your linked account, last sync and feed destination. |
-| `/hevy recent` | Show your latest workout or another member's latest workout. |
-| `/hevy routines` | List routine usage and the most recent session for each. |
+| `/hevy recent` | Show your latest workout. For another member, show their most recent available workout card from this feed. |
+| `/hevy routines` | List routine usage. For another member, include only individually shared workouts from this feed. |
 | `/hevy routine` | Show your planned sets, notes and rest timers for one routine. |
 | `/hevy sync` | Recheck your last 50 workouts for missed imports. |
 | `/hevy unlink` | Remove your stored key and import ledger. Previously imported lifts and existing Discord posts remain. |
@@ -87,6 +89,10 @@ import records, cached totals and receipts.
 Discord users listed in `ADMIN_USER_IDS` can use `/hevy feed` to set or clear
 the channel and `/hevy interval` to change the polling interval. Nonempty
 environment overrides take priority over changes saved through Discord.
+
+Status, sync and unlink replies are private. Requests about another
+member work only inside the configured feed. They rely on confirmed
+posts, so earlier workouts without a matching receipt may be missing.
 
 ## Imports and corrections
 
@@ -98,8 +104,9 @@ environment overrides take priority over changes saved through Discord.
   sessions with no weighted sets. Positive set loads become lift records.
   The bridge reports the exercise data supplied by Hevy.
 - With `HEVY_EDIT_SYNC=1` (the default), edits and deletions in Hevy update
-  the matching imported sets. The bridge can publish a correction if records
-  change. It skips edits when it cannot identify the original rows safely.
+  the matching imported sets. The bridge can publish a correction if
+  records change and the original workout was posted individually to that
+  channel. It skips edits when it cannot identify the original rows safely.
 - The personal dashboard shows the chosen profile's imported lifts. A new
   local-only profile has no Discord identity. Choose your existing profile
   during first-time setup to keep its linked workout history.

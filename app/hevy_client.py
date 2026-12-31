@@ -18,6 +18,7 @@ mappers are pure (no network) and unit-tested.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from datetime import datetime
@@ -32,9 +33,8 @@ API_BASE = "https://api.hevyapp.com/v1"
 _TIMEOUT = 15
 
 #: Attempts for a 429. Hevy rate-limits per key, and a single sync can burst a
-#: dozen requests — the workout page, the exercise-template catalogue, then the
-#: body-measurement pages, one per ten entries. Without a retry the whole sync is
-#: abandoned on the first refusal and its workouts wait for the next poll.
+#: dozen requests across workouts, templates, routines and edits. A short retry
+#: avoids abandoning the whole sync on the first refusal.
 _RATE_LIMIT_ATTEMPTS = 4
 
 #: Seconds to wait before retrying a 429 when Hevy sends no ``Retry-After``,
@@ -133,8 +133,8 @@ def decrypt_key(token: str) -> str:
     """Inverse of :func:`encrypt_key`."""
     try:
         return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
-    except InvalidToken as exc:  # pragma: no cover - corrupted DB row
-        raise HevyUnavailable("Stored Hevy API key is unreadable.") from exc
+    except (InvalidToken, UnicodeError):
+        raise HevyUnavailable("Stored Hevy API key is unreadable.") from None
 
 
 def fernet_ready() -> bool:
@@ -187,9 +187,12 @@ def _request(
             params=params or {},
             json=payload,
             timeout=_TIMEOUT,
+            # The custom api-key header would survive a cross-origin redirect.
+            allow_redirects=False,
         )
-    except requests.RequestException as exc:  # type: ignore[union-attr]
-        raise HevyError(f"Hevy request failed: {exc}") from exc
+    except (requests.RequestException, UnicodeError):  # type: ignore[union-attr]
+        # E.g. invalid-header errors can include the entire credential.
+        raise HevyError("Hevy request failed.") from None
     if resp.status_code in (401, 403):
         raise HevyAuthError("Hevy rejected the API key (401/403).")
     if resp.status_code == 429:
@@ -200,8 +203,8 @@ def _request(
         raise HevyNotFound(f"Hevy has no resource at {path}.")
     if resp.status_code == 409:
         raise HevyConflict(f"Hevy already has a resource at {path}.")
-    if resp.status_code >= 400:
-        raise HevyError(f"Hevy API error {resp.status_code}: {resp.text[:200]}")
+    if resp.status_code >= 300:
+        raise HevyError(f"Hevy API error {resp.status_code}.")
     if not (resp.text or "").strip():
         return {}  # 200 with an empty body (some writes answer this way)
     try:
@@ -249,13 +252,9 @@ def verify_key(api_key: str) -> dict:
     the key is rejected.
     """
     data = _get(api_key, "/workouts/count")
-    count = 0
-    if isinstance(data, dict):
-        count = data.get("workout_count", data.get("count", 0)) or 0
-    try:
-        count = int(count)
-    except (TypeError, ValueError):
-        count = 0
+    count = _as_int(data.get("workout_count", data.get("count"))) if isinstance(data, dict) else None
+    if count is None or count < 0:
+        raise HevyError("Hevy returned an invalid workout count.")
     return {"ok": True, "count": count}
 
 
@@ -283,12 +282,7 @@ def fetch_workout_count(api_key: str) -> int | None:
 
 def fetch_workouts(api_key: str, page: int = 1, page_size: int = 10) -> list[dict]:
     """Most recent workouts (one page). Hevy returns newest-first."""
-    data = _get(api_key, "/workouts", {"page": page, "pageSize": page_size})
-    if isinstance(data, dict):
-        return data.get("workouts", []) or []
-    if isinstance(data, list):
-        return data
-    return []
+    return fetch_workouts_page(api_key, page, page_size)[0]
 
 
 def fetch_workouts_page(
@@ -300,14 +294,11 @@ def fetch_workouts_page(
     (it only ever wants the newest page) but the deep-history walk needs to
     know when to stop."""
     data = _get(api_key, "/workouts", {"page": page, "pageSize": page_size})
-    if not isinstance(data, dict):
-        return ([], 0)
-    workouts = data.get("workouts", []) or []
-    try:
-        page_count = int(data.get("page_count") or 0)
-    except (TypeError, ValueError):
-        page_count = 0
-    return (workouts, page_count)
+    workouts = data.get("workouts") if isinstance(data, dict) else data
+    if not isinstance(workouts, list) or any(not isinstance(w, dict) or not w.get("id") for w in workouts):
+        raise HevyError("Hevy returned an invalid workout page.")
+    page_count = _as_int(data.get("page_count")) if isinstance(data, dict) else None
+    return workouts, page_count or 0
 
 
 def fetch_recent_workouts(api_key: str, limit: int = 50) -> list[dict]:
@@ -388,12 +379,11 @@ def fetch_workout(api_key: str, workout_id: str) -> dict | None:
         data = _get(api_key, f"/workouts/{workout_id}")
     except HevyNotFound:
         return None
-    if isinstance(data, dict):
-        inner = data.get("workout")
-        if isinstance(inner, dict):
-            return inner  # tolerate an envelope, like /user/info's "data"
-        return data
-    return None
+    workout = data.get("workout", data) if isinstance(data, dict) else None
+    if not isinstance(workout, dict) or str(workout.get("id")) != workout_id:
+        # Only a genuine 404 should mark a historical workout as withdrawn.
+        raise HevyError("Hevy returned an invalid workout.")
+    return workout
 
 
 def fetch_workout_events(
@@ -404,7 +394,9 @@ def fetch_workout_events(
         api_key, "/workouts/events",
         {"page": page, "pageSize": page_size, "since": since},
     )
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+        raise HevyError("Hevy returned an invalid workout event page.")
+    return data
 
 
 def walk_workout_events(
@@ -803,15 +795,16 @@ def push_body_measurement(api_key: str, date: str, fields: dict) -> str:
 
 def _as_float(value: Any) -> float | None:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _as_int(value: Any) -> int | None:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

@@ -11,7 +11,7 @@ from uuid import UUID
 from . import apple_health, personal_routes
 from .db import Database
 from .personal_routes import get_route
-from .personal_workouts import _sport
+from .personal_workouts import _activity_key
 
 __all__ = ["get_route", "import_phone", "merge_recordings"]
 
@@ -84,18 +84,6 @@ def _workout(item: object, now: datetime) -> dict:
         "end": end.isoformat(),
         "next_end": (end + timedelta(seconds=1)).isoformat(),
     }
-
-
-def _activity_key(activity):
-    # Shortcuts often add Indoor/Outdoor. XML uses HealthKit's long names
-    # where the exporter uses the shorter names shown in Fitness.
-    name = "".join(ch for ch in activity.casefold() if ch.isalnum())
-    name = name.removeprefix("hkworkoutactivitytype").removeprefix("indoor").removeprefix("outdoor")
-    return {
-        "highintensityintervaltraining": "hiit", "strengthtraining": "strength",
-        "swimbikerun": "multisport", "skatingsports": "skating", "surfingsports": "surfing",
-        "wheelchairrunpace": "wheelchairrun", "wheelchairwalkpace": "wheelchairwalk",
-    }.get(name, _sport(name))
 
 
 def _same_recording(a, b):

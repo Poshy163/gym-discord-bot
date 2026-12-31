@@ -4,8 +4,7 @@ from collections import Counter
 from datetime import datetime
 from hashlib import sha256
 
-from .personal_apple import _activity_key
-from .personal_workouts import _time
+from .personal_workouts import _activity_key, _time
 
 _SOURCE = {"apple": "Apple", "hevy": "Hevy", "strava": "Strava", "cardio": "cardio"}
 

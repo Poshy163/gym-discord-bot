@@ -149,7 +149,7 @@ class DbAuth:
         environment variable keeps the same password working instead.
         """
         env_password = self.env_password()
-        if env_password and hmac.compare_digest(supplied, env_password):
+        if env_password and hmac.compare_digest(supplied.encode(), env_password.encode()):
             if not self.stored_hash():
                 try:
                     self._db.meta_set(

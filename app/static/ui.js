@@ -30,12 +30,25 @@ export const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 
 let zone = 'UTC';
 let refresh;
-export function configure(timezone, load) { zone = timezone; refresh = load; }
+const formatters = new Map();
+export function configure(timezone, load) {
+  if (timezone !== zone) formatters.clear();
+  zone = timezone;
+  refresh = load;
+}
 export function reload() { return refresh(); }
+// Only cache the handful of display formats, never the underlying readings.
+function formatter(locale, options) {
+  const key = locale + JSON.stringify(options);
+  if (!formatters.has(key)) {
+    formatters.set(key, new Intl.DateTimeFormat(locale, {...options, timeZone:zone}));
+  }
+  return formatters.get(key);
+}
 export function fmt(value, options) {
   const d = new Date(value);
-  if (!value || isNaN(d)) return '—';
-  return d.toLocaleString('en-AU', {...options, timeZone:zone});
+  if (value == null || isNaN(d)) return '—';
+  return formatter('en-AU', options).format(d);
 }
 export const date = iso => fmt(iso, {day:'numeric',month:'short',year:'numeric'});
 export const dateTime = iso => fmt(iso, {day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit'});
@@ -46,8 +59,8 @@ export function duration(seconds) {
   return [h && h + 'h', m && m + 'm', (s % 60 || !s) && s % 60 + 's'].filter(Boolean).join(' ');
 }
 export function localInput(iso) {
-  const parts = new Intl.DateTimeFormat('sv-SE',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
-  return parts.format(new Date(iso || Date.now())).replace(' ','T');
+  const parts = formatter('sv-SE',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  return parts.format(new Date(iso ?? Date.now())).replace(' ','T');
 }
 export async function request(path, payload) {
   const response = await fetch(path, payload === undefined ? {} : {

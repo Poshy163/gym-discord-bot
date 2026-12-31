@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    chart, coverageGaps, coverageTable, reading, renderHealth, sampleLoader, sampleTable, sleepPanel, trend,
+    bedAgreement, chart, comparisonMarkup, coverageGaps, coverageTable, reading, renderHealth, sampleLoader,
+    sampleTable, sleepPanel, trend,
 } from '../app/static/health.js';
 
 const history = [
@@ -108,6 +109,31 @@ const nights = [
     {date: '2024-03-02', core: 400, sleep_minutes: 400, awake: 45},
     {date: '2024-03-03', in_bed: null, estimated_in_bed: 420, sleep_minutes: 410, awake: 40, core: 410},
 ];
+
+test('paired estimates use matched dates only, retain signed bias and count exact thresholds', () => {
+    const pair = (date, recorded, estimate) => ({date, in_bed:recorded, sleep_minutes:390,
+        bed_comparison:{estimate, watch:420, phone:405}});
+    const data = [pair('2023-12-31', 410.1, 440.1), pair('2024-01-01', 410, 395),
+        {date:'2024-03-01', in_bed:0}, {date:'2024-04-01', estimated_in_bed:320, sleep_minutes:300},
+        {date:'2024-05-31', in_bed:360, sleep_minutes:390, bed_comparison:{estimate:420, watch:360}}];
+    assert.deepEqual(bedAgreement(data), {n:3, shorter:1, median:30, mean:35, p90:60, bias:25,
+        within15:1, within30:2, within60:3, asleepOnly:(20.1+20+30)/3});
+    assert.equal(bedAgreement(data.slice(0,2)).median, 22.5);
+    assert.equal(bedAgreement(data, 'phone').n, 2);
+    assert.equal(bedAgreement(data, 'watch').n, 3);
+    assert.equal(bedAgreement(nights), null);
+    const report = comparisonMarkup([...data, pair('2024-06-01', 200, 800)], '2024-05-31');
+    assert.match(report, /3 matched nights/);
+    assert.match(report, /25 min longer/);
+    assert.match(report, /1 night, recorded time in bed was shorter/);
+    assert.match(report, /Apple Watch<\/th><td>2<\/td>/);
+    assert.match(report, /iPhone<\/th><td>2<\/td>/);
+    assert.doesNotMatch(report, /NaN|Infinity|June/);
+    assert.doesNotMatch(report, /same underlying sleep data/);
+    const overlap = comparisonMarkup([...data, {...pair('2024-06-01', 430, 425), sleep_minutes:420}], '2024-06-01');
+    assert.match(overlap, /On 1 of 4 matched Watch nights/);
+    assert.match(comparisonMarkup(data,'2023-01-01'), /No dates/);
+});
 
 test('in-bed trends prefer recorded values and never fill missing days on the client', () => {
     const mixed = trend(nights, 'in_bed', '2024-03-03', 0);

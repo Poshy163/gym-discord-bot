@@ -65,7 +65,8 @@ def encode(points: list, started_at: str, ended_at: str) -> dict:
 
 def save(conn, uid: int, workout_id: str, route: dict) -> bool:
     """A retry must not erase a longer track, altitude samples or the route URL."""
-    return bool(conn.execute("""
+    params = {**route, "owner": uid, "workout_id": workout_id, "route_id": uuid4().hex}
+    saved = conn.execute("""
         INSERT INTO apple_health_route AS r
             (user_id, workout_id, route_id, point_count, altitude_count, span_ms, points_zlib)
         VALUES (:owner, :workout_id, :route_id, :point_count, :altitude_count, :span_ms, :points_zlib)
@@ -75,19 +76,38 @@ def save(conn, uid: int, workout_id: str, route: dict) -> bool:
         WHERE excluded.point_count >= r.point_count AND excluded.altitude_count >= r.altitude_count
             AND excluded.span_ms >= r.span_ms - 1000
             AND (excluded.point_count > r.point_count OR excluded.altitude_count > r.altitude_count)
-    """, {**route, "owner": uid, "workout_id": workout_id, "route_id": uuid4().hex}).rowcount)
+    """, params).rowcount
+    if saved:
+        return True
+    # A matching retry can repair unreadable data. Leave equal-quality,
+    # healthy tracks alone and never decompress byte-identical replays.
+    row = conn.execute("""
+        SELECT points_zlib, point_count FROM apple_health_route
+        WHERE user_id=:owner AND workout_id=:workout_id
+            AND point_count=:point_count AND altitude_count=:altitude_count
+            AND :span_ms >= span_ms - 1000 AND points_zlib<>:points_zlib
+    """, params).fetchone()
+    if row is None or _decode(row) is not None:
+        return False
+    conn.execute("""
+        UPDATE apple_health_route SET points_zlib=:points_zlib, span_ms=:span_ms
+        WHERE user_id=:owner AND workout_id=:workout_id
+    """, params)
+    return True
 
 
 def get_route(db: Database, uid: int, route_id: str) -> list[dict] | None:
     if not isinstance(route_id, str) or not re.fullmatch("[0-9a-f]{32}", route_id):
         return None
-    with db._conn() as conn:
+    with db._read_snapshot() as conn:
         row = conn.execute("""
             SELECT points_zlib, point_count FROM apple_health_route
             WHERE user_id=? AND route_id=?
         """, (uid, route_id)).fetchone()
-    if not row:
-        return None
+    return _decode(row) if row else None
+
+
+def _decode(row) -> list[dict] | None:
     try:
         decoder = zlib.decompressobj()
         payload = decoder.decompress(row["points_zlib"], _MAX_BYTES + 1)

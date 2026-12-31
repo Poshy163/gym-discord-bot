@@ -340,13 +340,37 @@ def test_staged_sleep_wins_over_asleep_and_in_bed_is_separate(db):
     assert health.ingest(db, OWNER, _page(sleep=stages))["samples"] == 7
     assert health.DailyHistory().read(db, OWNER, UTC)["days"] == [
         {"date": DAY, "in_bed": 480, "asleep": 180, "core": 90, "deep": 60,
-         "rem": 60, "awake": 30, "sleep_minutes": 390},
+         "rem": 60, "awake": 30, "sleep_minutes": 390,
+         "bed_comparison": {"estimate": 420, "phone": 480}},
         {"date": "2024-06-02", "in_bed": 120},
     ]
     detail = health.day_detail(db, OWNER, UTC, DAY, 1)
     assert detail["total"] == 6
     assert {"type": "Sleep · In bed", "source": PHONE, "value": 480, "unit": "min",
             "start": "2024-05-31T22:30:00+00:00", "end": DAY + "T06:30:00+00:00"} in detail["items"]
+
+
+def test_estimate_comparison_holds_out_bed_and_uses_each_device_union(db):
+    stages = [
+        _sleep(1, "core", DAY + "T01:00:00Z", DAY + "T02:00:00Z"),
+        _sleep(2, "awake", DAY + "T02:00:00Z", DAY + "T02:08:00Z"),
+        _sleep(3, "deep", DAY + "T02:08:00Z", DAY + "T03:00:00Z"),
+    ]
+    bed = [
+        _sleep(4, "inBed", DAY + "T00:30:00Z", DAY + "T02:00:00Z", "Private iPhone"),
+        _sleep(5, "inBed", DAY + "T00:45:00Z", DAY + "T02:15:00Z", PHONE),
+        _sleep(6, "inBed", DAY + "T01:10:00Z", DAY + "T03:00:00Z", WATCH),
+        _sleep(7, "inBed", DAY + "T02:20:00Z", DAY + "T03:10:00Z", "Other tracker"),
+    ]
+    history = health.DailyHistory()
+    health.ingest(db, OWNER, _page(sleep=stages))
+    prior = history.read(db, OWNER, UTC)["days"][0]["estimated_in_bed"]
+    health.ingest(db, OWNER, _page(sleep=bed))
+    day = history.read(db, OWNER, UTC)["days"][0]
+    assert day["in_bed"] == 160 and day["sleep_minutes"] == 112 and prior == 120
+    assert day["bed_comparison"] == {"estimate": prior, "watch": 110, "phone": 105}
+    assert "estimated_in_bed" not in day and "Private" not in str(day)
+    assert history.read(db, OTHER, UTC)["days"] == []
 
 
 def test_in_bed_estimate_counts_only_covered_sleep_and_interior_awake_minutes(db):
@@ -402,7 +426,8 @@ def test_late_in_bed_reading_replaces_estimate_and_awake_alone_stays_blank(db):
     result = history.read(db, OWNER, UTC)
     assert result["samples"] == 6
     assert result["days"][1] == {"date": DAY, "core": 120, "deep": 55, "awake": 5,
-                                "sleep_minutes": 175, "in_bed": 220}
+                                "sleep_minutes": 175, "in_bed": 220,
+                                "bed_comparison": {"estimate": 180, "phone": 220}}
 
 
 def test_estimate_uses_actual_elapsed_time_on_adelaide_clock_change(db):
