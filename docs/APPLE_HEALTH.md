@@ -55,9 +55,12 @@ Your selected profile owns the uploads. Nothing from this connection is posted t
 
 - **Training** groups recordings with compatible Hevy and Strava workouts.
   Older matching iPhone workouts can gain missing route and heart data.
-  **GPS routes → View route** shows the track, coordinates and available
-  elevation locally. No map tiles, address lookup or third-party location
-  service are used. Only workouts with recorded, permitted GPS have tracks.
+  **GPS routes → View route** shows the track and elevation locally.
+  **Show coordinates** reveals the selected point. **Street map → Load map**
+  optionally requests the visible area from OpenStreetMap. It sends your IP
+  address and the dashboard origin along with tile requests. The route file
+  stays on your server. The layer starts off each time you open the viewer.
+  Only workouts with recorded, permitted GPS have tracks.
 - **Health** covers steps, active energy, exercise minutes, heart rate,
   resting heart rate, heart rate variability, sleep stages and body weight.
   Open a day to see original readings. Daily totals estimate overlaps by

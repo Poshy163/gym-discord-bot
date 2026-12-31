@@ -650,7 +650,8 @@ def build_app(
         name = request.match_info["name"]
         if name not in {
             "style.css", "ui.js", "fitness.js", "app.js",
-            "apple-import.js", "phone.js", "routes.js", "routes.css", "health.js", "health.css",
+            "apple-import.js", "phone.js", "routes.js", "track.js", "street-map.js",
+            "routes.css", "health.js", "health.css",
         }:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
@@ -673,7 +674,8 @@ def build_app(
         resp.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; "
-            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+            "img-src 'self' https://tile.openstreetmap.org",
         )
         return resp
 

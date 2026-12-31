@@ -73,7 +73,19 @@ chart range. Keep the file private. For a complete restore, use the
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.
 - **GPS routes** filters workouts with a saved track. **View route**
-  opens the track and elevation profile locally.
+  opens the private track and elevation profile. The arrows follow the
+  recording. Tap the map or drag across the elevation chart to inspect a
+  point. **Replay** moves along the distance in about 30 seconds. Use **Fit**
+  to reset the view. Coordinates stay hidden until you reveal them.
+- Workout distance comes from your watch. GPS distance adds the distances
+  between recorded points and excludes gaps and isolated spikes. Estimated
+  ascent and descent ignore small reversals below three metres. These
+  display calculations leave the original samples intact.
+- The street layer is off each time you open a route. **Street map → Load
+  map** requests visible [OpenStreetMap](https://www.openstreetmap.org/copyright)
+  tiles directly from your browser. This shares the approximate area,
+  your IP address and site origin with the provider. Tiles may be cached
+  by your browser. Select **Hide streets** to return to the local grid.
 - **Sync Strava** appears for linked profiles. It fetches up to 100
   recent workouts from the last 90 days.
 

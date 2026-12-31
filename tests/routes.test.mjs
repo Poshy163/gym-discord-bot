@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    prepareTrack, profileIndex, profilePaths, fitView, moveView, ruler, nearestSample, showRoute,
+    prepareTrack, profileIndex, profilePaths, fitView, resizeView, moveView, ruler, nearestSample, showRoute,
 } from '../app/static/routes.js';
 
 const near = (a, b, epsilon = 1e-6) => assert.ok(Math.abs(a - b) < epsilon, `${a} ≉ ${b}`);
@@ -68,6 +68,43 @@ test('single points, repeated positions and constant elevation keep finite geome
         assert.ok(Number.isFinite(fitView(track, 320, 250).scale));
         assert.doesNotMatch(profilePaths(track).line, /NaN|Infinity/);
     }
+});
+
+test('gaps suppress the invented connecting distance, elevation line and isolated bad fix', () => {
+    const route = [0, .0001, 10, .0003, .0004, .002, .0021].map((lon, i) => ({
+        ...point(0, lon, i === 2 ? 999 : i),
+        t: new Date(Date.UTC(2025, 0, 1, 0, i >= 5 ? 5 : 0, i)).toISOString(),
+    }));
+    const track = prepareTrack(route);
+    assert.equal(track.gaps, 2);
+    assert.equal(track.omitted, 1);
+    assert.equal(track.points.length, 6);
+    assert.equal(track.high, 6);
+    near(track.total, 33.36, .03);
+    assert.equal(profilePaths(track).line.split('M').length, 4);
+    assert.equal(route[2].lon, 10);
+});
+
+test('dense profiles keep peaks and troughs without enormous SVG strings', () => {
+    const rows = Array.from({length: 100000}, (_, i) =>
+        point(3, i / 1e6, i === 62003 ? -99 : i === 501 ? 100 : 1));
+    const track = prepareTrack(rows);
+    const {line, area} = profilePaths(track, 360);
+    assert.match(line, / 94\.00/);
+    assert.match(line, / 6\.00/);
+    assert.ok(line.length + area.length < 50000);
+    assert.equal(track.points[62003].alt, -99);
+});
+
+test('zoom and map centre survive rotation and narrow routes stay reachable', () => {
+    const track = prepareTrack([point(0, 0), point(.004, 0)]);
+    const view = moveView(fitView(track, 390, 400), {x: 195, y: 200}, {x: 214, y: 214}, 2);
+    const rotated = resizeView(track, view, 700, 340);
+    assert.equal(rotated.zoom, 2);
+    near((rotated.width / 2 - rotated.x) / rotated.scale, (195 - view.x) / view.scale);
+    near((rotated.height / 2 - rotated.y) / rotated.scale, (200 - view.y) / view.scale);
+    const moved = moveView(view, {x: 0, y: 0}, {x: 9999, y: 0});
+    assert.ok(moved.x <= 390 - 60);
 });
 
 test('fits the whole track on portrait and landscape screens with a readable metre scale', () => {

@@ -146,7 +146,9 @@ dialog .actions:last-child{justify-content:end}
 .phone-guide ol{margin:0;padding-left:20px;font-size:.91rem}
 .phone-guide li{margin-bottom:10px}
 .workout-route{margin-top:7px;color:var(--accent);background:var(--wash);padding:5px 10px;
-  border:none;min-height:34px;font-size:.84rem}
+  border:none;min-height:38px;font-size:.84rem}
+.workout-filter [data-routes][aria-pressed=true]{background:var(--wash);color:var(--accent);border-color:var(--accent)}
+@media(pointer:coarse){.workout-route,.workout-filter [data-routes]{min-height:44px}}
 #apple-workouts{scroll-margin-top:24px}
 .workout-filter input{flex:1 1 230px}
 .workout-filter select,#apple-workouts [data-nav] select{width:auto;max-width:100%}

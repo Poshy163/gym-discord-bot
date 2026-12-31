@@ -203,7 +203,8 @@ function workoutRow({ref, start, name, source, details, apple, strava, cardio}) 
         <div class="workout-name"><strong>${esc(name)}</strong>
             ${details.length ? `<small>${esc(details.join(' · '))}</small>` : ''}
             <small class="accent">${esc(source)}</small>
-            ${apple?.has_route ? button('route', 'View route', 'route', ref.apple, 'workout-route') : ''}</div>
+            ${apple?.has_route ? `<button type="button" class="workout-route" data-do="route" data-index="${ref.apple}"
+                aria-label="View route for ${esc(name)} on ${esc(date(start))} at ${esc(time)}">${icon('route')} View route</button>` : ''}</div>
         <div class="workout-stats">
             ${metric('Duration', duration(seconds))}
             ${metric('Distance', distance == null ? '—' : distance < 1000 ? amount(distance, 'm') : amount(distance / 1000, 'km'))}
@@ -233,6 +234,7 @@ function linkedWorkouts(panel, data) {
             <select aria-label="Filter by source"><option value="">All sources</option>${sources}
             ${routes ? `<option value="routes">With GPS routes (${routes})</option>` : ''}
             ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}</select>
+            ${routes ? `<button data-routes aria-pressed="false">${icon('route')} GPS routes (${number(routes)})</button>` : ''}
         </div>
         <div data-results></div>
         <div class="row" data-nav><button type="button" data-newer>Newer</button>
@@ -255,6 +257,7 @@ function linkedWorkouts(panel, data) {
             `<p class="muted">${all.length ? 'No workouts match these filters.' : 'Connect your iPhone or log a workout to get started.'}</p>`;
     }
     function filter() {
+        find('[data-routes]')?.setAttribute('aria-pressed', String(source.value === 'routes'));
         const query = search.value.toLowerCase().trim();
         results = all.filter(w => {
             if (source.value === 'matched' && Object.keys(w.ref).length < 2) return false;
@@ -272,6 +275,10 @@ function linkedWorkouts(panel, data) {
         render(0);
     }
     search.oninput = source.onchange = filter;
+    if (routes) find('[data-routes]').onclick = () => {
+        source.value = source.value === 'routes' ? '' : 'routes';
+        filter();
+    };
     older.onclick = () => render(page + 1);
     newer.onclick = () => render(page - 1);
     pages.onchange = () => render(Number(pages.value));

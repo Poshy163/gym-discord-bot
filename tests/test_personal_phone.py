@@ -146,6 +146,14 @@ def test_tunnel_serves_only_the_authenticated_upload():
             async with (TestClient(TestServer(app)) as journal,
                         TestClient(TestServer(app[webui.PHONE_RECEIVER])) as tunnel):
                 await _login(journal)
+                response = await journal.get("/training")
+                policy = response.headers["Content-Security-Policy"]
+                assert "img-src 'self' https://tile.openstreetmap.org" in policy
+                assert "default-src 'self'" in policy and "connect-src *" not in policy
+                assert response.headers["Referrer-Policy"] == "no-referrer"
+                for name in ("track.js", "street-map.js", "routes.js"):
+                    assert (await journal.get("/static/" + name)).status == 200
+                    assert (await tunnel.get("/static/" + name)).status == 404
                 for bad in ("http://example.org", "https://a:b@host", "exam ple.org",
                             "example.org/admin", "example.org?token=guess", "//example.org"):
                     assert (await journal.post(SETTINGS, json={"action": "address", "address": bad})).status == 400
