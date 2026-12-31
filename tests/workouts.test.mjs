@@ -27,8 +27,8 @@ test('history retains original metrics, source labels and editable cardio indice
     const history = workoutHistory(data);
     assert.deepEqual(history.map(w => w.name), ['Upper body','Park run','Bike']);
     assert.deepEqual(history[0].details, ['Strength','5 lifts']);
-    assert.equal(history[0].source, 'Apple Health · Hevy');
-    assert.equal(history[1].source, 'Apple Health · Strava · Cardio log');
+    assert.equal(history[0].source, 'iPhone · Hevy');
+    assert.equal(history[1].source, 'iPhone · Strava · Cardio log');
     assert.deepEqual(history[1].details, ['Running','Watch']);
     assert.equal(history[1].apple.distance_m, 5040);
     assert.equal(history[1].cardio, data.cardio[1]);

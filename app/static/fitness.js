@@ -2,6 +2,7 @@ import {
     esc, date, dateTime, duration, fmt, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
 } from './ui.js';
 import {importApple} from './apple-import.js';
+import {showRoute} from './routes.js';
 
 const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 2});
 const amount = (value, unit) => value == null ? '—' : `${number(value)} ${unit}`;
@@ -165,7 +166,7 @@ async function syncStrava(btn) {
     }
 }
 
-const sourceLabels = {apple: 'Apple Health', hevy: 'Hevy', strava: 'Strava', cardio: 'Cardio log'};
+const sourceLabels = {apple: 'iPhone', hevy: 'Hevy', strava: 'Strava', cardio: 'Cardio log'};
 
 // Both views use the same groups. The original arrays remain available to
 // the import preview, lift history and cardio editor.
@@ -201,12 +202,14 @@ function workoutRow({ref, start, name, source, details, apple, strava, cardio}) 
         <div class="workout-time">${esc(date(start))}<small>${esc(time)}</small></div>
         <div class="workout-name"><strong>${esc(name)}</strong>
             ${details.length ? `<small>${esc(details.join(' · '))}</small>` : ''}
-            <small class="accent">${esc(source)}</small></div>
+            <small class="accent">${esc(source)}</small>
+            ${apple?.has_route ? button('route', 'View route', 'route', ref.apple, 'workout-route') : ''}</div>
         <div class="workout-stats">
             ${metric('Duration', duration(seconds))}
             ${metric('Distance', distance == null ? '—' : distance < 1000 ? amount(distance, 'm') : amount(distance / 1000, 'km'))}
             ${metric('Active energy', amount(apple?.active_kcal, 'kcal'))}
-            ${metric('Avg heart rate', amount(apple?.avg_heart_rate, 'bpm'))}
+            ${metric('Avg heart rate', amount(apple?.avg_heart_rate, 'bpm') +
+                (apple?.max_heart_rate != null ? `<small>Max ${amount(apple.max_heart_rate, 'bpm')}</small>` : ''))}
         </div>${log}</li>`;
 }
 
@@ -220,20 +223,23 @@ function linkedWorkouts(panel, data) {
         return count ? `<option value="${key}">${label} (${count})</option>` : '';
     }).join('');
     const matched = all.filter(row => Object.keys(row.ref).length > 1).length;
+    const routes = all.filter(row => row.apple?.has_route).length;
     panel.innerHTML = `<div class="row">
         <div class="actions"><h2>Workout history</h2><span class="tag" data-total aria-live="polite"></span></div>
-        ${data.strava.linked ? button('sync', 'Sync Strava', 'refresh') : ''}
+        <a class="link" href="/settings#iphone">${icon('refresh')} iPhone sync</a>
         </div>
         <div class="actions workout-filter">
             <input type="search" placeholder="Search workouts, dates or devices" aria-label="Search workouts">
             <select aria-label="Filter by source"><option value="">All sources</option>${sources}
+            ${routes ? `<option value="routes">With GPS routes (${routes})</option>` : ''}
             ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}</select>
         </div>
         <div data-results></div>
         <div class="row" data-nav><button type="button" data-newer>Newer</button>
             <select aria-label="Workout page"></select>
             <button type="button" data-older>Older</button></div>
-        ${sync.length ? `<small>${esc(sync.join(' · '))}</small>` : ''}`;
+        <div class="row"><small>${esc(sync.join(' · '))}</small>
+            ${data.strava.linked ? button('sync', 'Sync Strava', '', '', 'link') : ''}</div>`;
     const find = selector => panel.querySelector(selector);
     const source = find('.workout-filter select'), search = find('input');
     const newer = find('[data-newer]'), older = find('[data-older]'), pages = find('[data-nav] select');
@@ -246,13 +252,14 @@ function linkedWorkouts(panel, data) {
         older.disabled = (page + 1) * size >= results.length;
         find('[data-results]').innerHTML = results.length ?
             `<ul class="workouts">${results.slice(page * size, (page + 1) * size).map(workoutRow).join('')}</ul>` :
-            `<p class="muted">${all.length ? 'No workouts match these filters.' : 'Import Apple Health or log a workout to get started.'}</p>`;
+            `<p class="muted">${all.length ? 'No workouts match these filters.' : 'Connect your iPhone or log a workout to get started.'}</p>`;
     }
     function filter() {
         const query = search.value.toLowerCase().trim();
         results = all.filter(w => {
-            if (source.value === 'matched' ? Object.keys(w.ref).length < 2 :
-                source.value && !(source.value in w.ref)) return false;
+            if (source.value === 'matched' && Object.keys(w.ref).length < 2) return false;
+            if (source.value === 'routes' && !w.apple?.has_route) return false;
+            if (source.value in sourceLabels && !(source.value in w.ref)) return false;
             return !query || [w.name, ...w.details, w.source, date(w.start), w.cardio?.activity]
                 .join(' ').toLowerCase().includes(query);
         });
@@ -274,7 +281,7 @@ function linkedWorkouts(panel, data) {
 function training(view, data) {
     const {lifts, bests, goals, programs, stats} = data;
     view.innerHTML = `<div class="row"><h1>Training</h1>
-        <div class="actions">${button('apple', 'Import Apple Health', 'upload')}
+        <div class="actions">${button('apple', 'Import JSON', 'upload')}
         ${button('cardio', 'Log cardio', 'heart')}
         ${button('lift', 'Log lift', 'plus', '', 'primary')}</div></div>
         <section class="panel stack" id="apple-workouts"></section>
@@ -480,7 +487,8 @@ export function renderFitness(view, tab, data) {
         if (!btn) return;
         const {do: action, index: i} = btn.dataset;
         if (action === 'sync') return syncStrava(btn);
-        if (action === 'apple') return importApple(data.apple);
+        if (action === 'apple') return importApple();
+        if (action === 'route') return showRoute(data.apple[i]);
         const [kind, op] = action.split('-');
         const list = {
             cardio: data.cardio, goal: data.goals, program: data.programs, food: data.foods, recipe: data.recipes,

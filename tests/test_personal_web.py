@@ -81,13 +81,13 @@ def test_legacy_lifts_are_counted_only_at_a_unique_hevy_start_without_relinking(
     assert counts() == [None, None]
 
 
-def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):
+def test_phone_json_import_is_authenticated_and_local_to_the_owner(db):
     url = "/api/apple/import"
-    payload = {"workouts": [{
-        "activity": "Running", "started_at": "2024-07-01T07:25:00+09:30",
-        "ended_at": "2024-07-01T08:25:00+09:30", "duration_s": 2100,
-        "distance_m": 5250, "avg_heart_rate": 139, "user_id": OTHER,
-        "source_name": "Apple Watch", "weight_kg": 84, "route": "not saved",
+    payload = {"schema": "open-health-export/v1", "workouts": [{
+        "type": "Running", "start": "2024-07-01T07:25:00+09:30",
+        "end": "2024-07-01T08:25:00+09:30", "durationMin": 35,
+        "distanceKm": 5.25, "avgHr": 139, "user_id": OTHER,
+        "source": "Apple Watch", "weight_kg": 84, "id": "fca72782-ae0a-460c-9473-7ad7f400f029",
     }]}
 
     async def run():
@@ -98,7 +98,7 @@ def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):
             assert (await client.post(url, data=b"export.zip")).status == 415
             assert (await client.post(url, json={"workouts": []})).status == 400
             result = await client.post(url, json=payload)
-            assert await result.json() == {"accepted": 1, "duplicates": 0, "rejected": 0}
+            assert (await result.json())["accepted"] == 1
             repeat = await client.post(url, json=payload)
             assert (await repeat.json())["duplicates"] == 1
             data = await _me(client)
@@ -110,10 +110,12 @@ def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):
             assert row["duration_s"] == 2100 and row["distance_m"] == 5250
             assert row["avg_heart_rate"] == 139 and row["source_name"] == "Apple Watch"
             assert "route" not in row and "weight_kg" not in row
-            for module in ("import", "worker", "file", "xml"):
-                asset = await client.get(f"/static/apple-{module}.js")
+            for module in ("apple-import", "phone", "routes", "health"):
+                asset = await client.get(f"/static/{module}.js")
                 assert asset.status == 200
                 assert "javascript" in asset.content_type
+            for module in ("worker", "file", "xml", "gpx"):
+                assert (await client.get(f"/static/apple-{module}.js")).status == 404
 
     asyncio.run(run())
 

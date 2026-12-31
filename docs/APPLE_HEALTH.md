@@ -1,56 +1,84 @@
-# Import Apple Watch workouts
+# Automatic iPhone sync
 
-Gym Journal reads the standard Apple Health export in your browser. This is
-a manual import. It works without Strava, a subscription, a Discord account
-or a public callback URL.
+Gym Journal accepts [Actually Free Health Data](https://apps.apple.com/au/app/actually-free-health-data/id6847408042)
+webhooks and JSON files in the [v1 format](https://github.com/elijahmurray/actually-free-health-data#receiver-schema).
+Your selected profile owns the uploads. Nothing from this connection is posted to Discord, Hevy or Strava.
 
-## Export on your iPhone
+## Prepare the receiver
 
-1. Open **Health** and tap your profile picture or initials.
-2. Choose **Export All Health Data** and confirm the export.
-3. In the share sheet, choose **Save to Files**. Choose **On My iPhone**
-   to keep the file on that device.
+1. Sign in to your private dashboard and confirm the selected profile.
+2. For remote uploads, use a dedicated trusted HTTPS hostname. The optional
+   receiver listens on container port `8080` by default. Publish the commented
+   `8098:8080` mapping in Compose if the connector runs on another host.
+   Set `PHONE_WEBHOOK_PORT=0` to stop this separate listener. The dashboard
+   also supports uploads over an existing private HTTPS connection.
+3. For a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/),
+   use a published application with a dedicated hostname, path
+   `^/api/apple/ingest$` and HTTP service `http://<journal-host>:8098`.
+   Keep the dashboard port private. The connector forwards the original
+   path. Cloudflare terminates TLS and can process the upload, including
+   precise GPS and health data. Use a trusted network between connector
+   and journal. Interactive login challenges prevent background delivery.
+4. In **Settings → iPhone sync → Set HTTPS address**, save the dedicated
+   hostname. This only controls the URL offered for copying. Verify the
+   destination before sending any data. Check that the receiver rejects an
+   unauthenticated JSON POST with 401 and that its root cannot open your
+   journal. Opening the upload path in a browser normally returns 405.
+5. On your phone, open the private dashboard and select **Connect iPhone →
+   Create upload key**. Keep the dialog open until you copy the URL and
+   the entire **Authorization** value. Only a digest of the key is saved.
+   Anyone with this key can upload data to your profile. **Replace key**
+   invalidates the old key. **Disconnect** stops uploads and preserves history.
 
-The ZIP contains other personal health information. Keep it private and
-remove unneeded copies when you're finished. For the iPhone export steps,
-see [Apple's Health guide](https://support.apple.com/guide/iphone/iph5ede58c3d/ios).
+## Configure Actually Free Health Data
 
-## Import in your journal
+1. During onboarding or under **About → Data types**, select all nine
+   types and turn on **Include GPS routes**. Grant read access for the
+   selected data and workout routes in Health.
+2. Under **Destinations**, add an enabled **Webhook**. Paste the webhook
+   URL. Set the header named `Authorization` to the full copied value,
+   including a single `Bearer ` prefix. Keep credentials out of URLs.
+3. Choose all types under **Send** and set **Send history from** early
+   enough for the oldest records you want. Start with a batch size of 50
+   for GPS workouts. For a large history, use two destinations with the
+   same URL and header. Enable workouts only on the first and the other
+   eight types on the second, with a batch size of 1,000 for those readings.
+4. Tap **Send test** and confirm **Check connection** shows a new test
+   time in the dashboard. A test stores no measurements. Tap **Save**,
+   run **Sync now** and keep the phone unlocked during the first sync.
+   Check the app's sync log. Repeat if more history remains.
+5. Allow background refresh. iOS schedules delivery, so updates can lag.
+   Opening the app also starts a sync. If you enabled routes after syncing,
+   use **Send everything again** on the workout destination.
 
-1. Open **Training → Import Apple Health** in your signed-in journal.
-2. Choose the ZIP from Files. If you already extracted it, select
-   `export.xml` inside the export folder. The clinical document
-   `export_cda.xml` and individual route files are unsupported.
-3. Leave the page open while it reads the archive. Review the dates,
-   activities and sources. New workouts start selected. **Select all**
-   applies across pages. Clear it to pick individual workouts.
-4. Choose **Import selected**. Find the saved results under **Workout
-   history**. Choose **Apple Health** in the source filter to see every
-   imported workout, including ones shared with another source.
-   Your latest sessions also appear on Overview.
+## What appears in the journal
 
-## Privacy and repeats
+- **Training** groups recordings with compatible Hevy and Strava workouts.
+  Older matching iPhone workouts can gain missing route and heart data.
+  **GPS routes → View route** shows the track, coordinates and available
+  elevation locally. No map tiles, address lookup or third-party location
+  service are used. Only workouts with recorded, permitted GPS have tracks.
+- **Health** covers steps, active energy, exercise minutes, heart rate,
+  resting heart rate, heart rate variability, sleep stages and body weight.
+  Open a day to see original readings. Daily totals estimate overlaps by
+  preferring Watch data, then iPhone data, then other devices. Sleep is
+  grouped by the segment end shifted six hours toward the next morning.
+  Totals may differ from the Health app.
+- **Weight** includes phone readings. A scale or manual reading within
+  30 minutes takes precedence, preserving body composition. Raw phone
+  weights remain available in **Health**.
 
-The browser reads the file on your device. Only the selected summaries
-are sent to your own dashboard. Each may contain the activity, start and end
-times, duration, source, distance, active calories and average heart rate.
-The importer does not send the archive, GPS tracks, weigh-ins or unrelated
-Health records. Apple workouts stay out of Discord and Hevy.
+## Retries and privacy
 
-Repeat the export and import to add later workouts. Matching Apple Health
-workouts with the same start and end times to the second are skipped.
-Existing records are preserved. Training and Overview show a single entry
-for matching recordings. Choose **Multiple sources** to review matches.
-Each source filter includes its matches, so the counts can overlap.
+The receiver accepts a JSON POST at `/api/apple/ingest` with up to 5,000
+records, 64 MiB and 500,000 GPS points per batch. Tracks are limited to
+100,000 points each. A malformed track can be skipped while the workout
+is retained. Check **Settings → iPhone sync** for skipped records across
+batches. Invalid envelopes and oversized batches fail so they can be retried.
+Reduce batch size or split the history into shorter date ranges if needed.
+The app can also export JSON for **Health → Import JSON**.
 
-The journal compares start times within one second. A Hevy match needs
-Hevy attribution or a strength workout. For Strava the activity and
-duration must agree, allowing for generic workout labels and pauses.
-Conflicting distances or ambiguous pairings keep records separate.
-A cardio log joins a Strava workout only through an existing link.
-Its edit and delete controls still apply to the local log.
-
-If a browser cannot read the ZIP, extract it on a trusted device and
-choose `export.xml`. A large file can take a while to process. Cancel
-before saving to discard the preview. When a save is interrupted, earlier
-batches may already be in the journal. Reopen the same export to finish.
+Repeated identifiers are safe to resend. Phone deletion notices cannot
+erase your journal. Earlier workout summaries remain in place. The old
+Health ZIP and XML workflow has been removed. Protect the local database
+and backups, which can contain precise location history.

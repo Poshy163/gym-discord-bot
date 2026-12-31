@@ -138,11 +138,15 @@ dialog::backdrop{background:#03090db5;backdrop-filter:blur(4px)}
 dialog form{padding:var(--pad);display:grid;gap:16px}
 dialog .grid{gap:14px}
 dialog .actions:last-child{justify-content:end}
-.apple-preview{overflow-wrap:anywhere;min-width:0}
-.apple-preview [data-list]{max-height:clamp(128px,90dvh - 460px,340px);overflow-y:auto;margin:6px 0}
-.apple-preview [data-pages]{margin-top:10px}
-.apple-preview input[type=checkbox]{flex:none}
-.apple-preview small,#apple-workouts small{display:block}
+.apple-preview{overflow-wrap:anywhere;min-width:0;background:var(--wash);border-radius:9px;padding:12px}
+.phone-field{display:flex;align-items:end;gap:10px}
+.phone-field label{flex:1}
+.phone-key{padding:var(--pad)}
+#iphone{scroll-margin-top:16px}
+.phone-guide ol{margin:0;padding-left:20px;font-size:.91rem}
+.phone-guide li{margin-bottom:10px}
+.workout-route{margin-top:7px;color:var(--accent);background:var(--wash);padding:5px 10px;
+  border:none;min-height:34px;font-size:.84rem}
 #apple-workouts{scroll-margin-top:24px}
 .workout-filter input{flex:1 1 230px}
 .workout-filter select,#apple-workouts [data-nav] select{width:auto;max-width:100%}
@@ -186,7 +190,7 @@ input[type=file]::file-selector-button{border:none;border-radius:5px;background:
   .identity{border:none;padding:0;margin:0}.identity div{display:none}
   .brand{font-size:1.24rem;padding:0}.brand img{width:31px;height:31px}
   nav{position:fixed;inset:auto 0 0;display:flex;gap:0;padding:6px 5px calc(7px + env(safe-area-inset-bottom));z-index:5;background:var(--side);border-top:1px solid var(--line)}
-  nav a{font-size:.72rem;flex:1;flex-direction:column;gap:5px;justify-content:center;padding:7px 1px}
+  nav a{font-size:clamp(.63rem,2.8vw,.72rem);flex:1;min-width:0;flex-direction:column;gap:5px;justify-content:center;padding:7px 1px}
   nav a[aria-current]{background:transparent}
   .workspace{padding:0 15px calc(95px + env(safe-area-inset-bottom))}
   header{min-height:61px;font-size:.81rem}

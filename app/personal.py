@@ -10,7 +10,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
-from . import ha_client, personal_fitness, tdee
+from . import ha_client, personal_fitness, personal_health, tdee
 from .db import Database
 
 OWNER = "personal_owner_v1"
@@ -90,6 +90,7 @@ def summary(db: Database, uid: int, tz) -> dict:
     fitness = personal_fitness.summary(db, uid, tz)
     goal = db.bodyweight_goal_get(uid)
     weights = [dict(row) for row in db.bodyweight_history(0, uid, limit=-1)]
+    weights = personal_health.merge_weights(db, uid, weights)
     histories = db.body_metric_histories(uid, ha_client.METRICS_BY_KEY,
                                          limit_per_metric=len(weights))
     metrics = [{
@@ -116,11 +117,23 @@ def summary(db: Database, uid: int, tz) -> dict:
             WHERE h.user_id=:owner AND h.retracted_at IS NULL AND h.started_at IS NOT NULL
             ORDER BY h.started_at DESC
         """, {"owner": uid})]
-        apple = [dict(row) for row in c.execute("""
-            SELECT activity, started_at, ended_at, duration_s, distance_m, active_kcal,
-                   avg_heart_rate, source_name
-            FROM apple_health_workout WHERE user_id=? ORDER BY started_at DESC
-        """, (uid,))]
+        apple = []
+        for row in c.execute("""
+            SELECT w.activity, w.started_at, w.ended_at, w.duration_s, w.distance_m,
+                   w.active_kcal, w.avg_heart_rate, w.source_name, r.route_id,
+                   (SELECT max(p.max_heart_rate) FROM apple_health_phone_id p
+                    WHERE p.user_id=w.user_id AND p.workout_id=w.workout_id) AS max_heart_rate
+            FROM apple_health_workout w
+            LEFT JOIN apple_health_route r USING (user_id, workout_id)
+            WHERE w.user_id=? ORDER BY w.started_at DESC
+        """, (uid,)):
+            item = dict(row)
+            item["has_route"] = item["route_id"] is not None
+            if not item["has_route"]:
+                del item["route_id"]
+            if item["max_heart_rate"] is None:
+                del item["max_heart_rate"]
+            apple.append(item)
     return {
         **fitness, "name": profile_name(db, uid), "timezone": str(tz),
         "weights": weights, "metrics": metrics,

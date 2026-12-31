@@ -594,12 +594,22 @@ async def _run() -> int:
     )
 
     runner = None
+    phone_runner = None
     if not cfg["WEBUI_DISABLED"]:
         runner = await webui.start_server(
             app, cfg["WEBUI_BIND_HOST"], cfg["WEBUI_PORT"],
         )
         LOG.info("Dashboard listening on %s:%s",
                  cfg["WEBUI_BIND_HOST"], cfg["WEBUI_PORT"])
+        phone_port = cfg["PHONE_WEBHOOK_PORT"]
+        if phone_port:
+            if not 0 < phone_port <= 65535 or phone_port == cfg["WEBUI_PORT"]:
+                raise ValueError("PHONE_WEBHOOK_PORT must be a separate port or 0.")
+            phone_runner = await webui.start_server(
+                app[webui.PHONE_RECEIVER], cfg["WEBUI_BIND_HOST"], phone_port,
+            )
+            LOG.info("Upload-only iPhone receiver listening on %s:%s",
+                     cfg["WEBUI_BIND_HOST"], phone_port)
         if not auth.is_claimed():
             LOG.warning(
                 "\n" + "=" * 72 + "\n"
@@ -629,6 +639,8 @@ async def _run() -> int:
     LOG.info("Shutting down.")
     await _cancel_and_drain(tasks)
     await supervisor.shutdown()
+    if phone_runner is not None:
+        await phone_runner.cleanup()
     if runner is not None:
         await runner.cleanup()
     db.close()

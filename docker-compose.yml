@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     ports:
       - "8099:8081"
+      # Optional upload-only origin for an iPhone webhook tunnel.
+      # - "8098:8080"
     volumes:
       - gym-data:/data
 

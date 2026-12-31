@@ -592,6 +592,9 @@ _SETTINGS: tuple[Setting, ...] = (
     _S("WEBUI_PORT", "int", "8081", "webui", _int,
        apply="env-only", label="Port",
        help="Container-internal. Must match the compose port mapping."),
+    _S("PHONE_WEBHOOK_PORT", "int", "8080", "webui", _int,
+       apply="env-only", label="iPhone upload port",
+       help="Separate upload-only listener for a tunnel. Set to 0 to disable it."),
 
     # ---- Storage & logging -----------------------------------------------
     _S("DB_PATH", "path", "/data/gym.sqlite3", "storage", _str,

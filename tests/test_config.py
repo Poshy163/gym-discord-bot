@@ -159,6 +159,7 @@ PRE_REFACTOR_DEFAULTS = {
     "WEBUI_DISABLED": False,
     "WEBUI_BIND_HOST": "0.0.0.0",
     "WEBUI_PORT": 8081,
+    "PHONE_WEBHOOK_PORT": 8080,
     "DB_PATH": "/data/gym.sqlite3",
     "LOG_LEVEL": "INFO",
     "LOG_FORMAT": "text",

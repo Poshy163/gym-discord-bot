@@ -676,6 +676,53 @@ CREATE TABLE IF NOT EXISTS apple_health_workout (
 CREATE INDEX IF NOT EXISTS idx_apple_health_workout_user_started
     ON apple_health_workout (user_id, started_at);
 
+-- Phone UUIDs can also identify a workout previously imported via XML or
+-- Shortcuts. Keep the original primary key, and never expose the UUID.
+CREATE TABLE IF NOT EXISTS apple_health_phone_id (
+    user_id          INTEGER NOT NULL,
+    healthkit_hash   TEXT    NOT NULL,
+    workout_id       TEXT    NOT NULL,
+    max_heart_rate   REAL,
+    PRIMARY KEY (user_id, healthkit_hash),
+    FOREIGN KEY (user_id, workout_id)
+        REFERENCES apple_health_workout (user_id, workout_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_apple_health_phone_workout
+    ON apple_health_phone_id (user_id, workout_id);
+
+-- GPS is read separately from dashboard summaries. The opaque route key
+-- stays stable if a later upload supplies a more complete recording.
+CREATE TABLE IF NOT EXISTS apple_health_route (
+    user_id          INTEGER NOT NULL,
+    workout_id       TEXT    NOT NULL,
+    route_id         TEXT    NOT NULL UNIQUE,
+    point_count      INTEGER NOT NULL,
+    altitude_count   INTEGER NOT NULL,
+    span_ms          INTEGER NOT NULL,
+    points_zlib      BLOB    NOT NULL,
+    PRIMARY KEY (user_id, workout_id),
+    FOREIGN KEY (user_id, workout_id)
+        REFERENCES apple_health_workout (user_id, workout_id) ON DELETE CASCADE
+);
+
+-- Private phone samples. Seconds are UTC. The display anchor groups sleep
+-- stages from the same night across midnight without altering either timestamp.
+CREATE TABLE IF NOT EXISTS phone_health_sample (
+    user_id INTEGER NOT NULL,
+    sample_id BLOB NOT NULL,
+    kind TEXT NOT NULL,
+    started REAL NOT NULL,
+    ended REAL,
+    anchor REAL NOT NULL,
+    quantity REAL,
+    stage TEXT,
+    source TEXT NOT NULL,
+    UNIQUE(user_id, kind, sample_id)
+);
+CREATE INDEX IF NOT EXISTS idx_phone_health_time ON phone_health_sample(user_id, anchor);
+CREATE INDEX IF NOT EXISTS idx_phone_health_weight ON phone_health_sample(user_id, started)
+    WHERE kind='weight_body_mass';
+
 -- Linked Hevy (hevyapp.com) accounts. Hevy uses a per-user API key (no OAuth),
 -- stored Fernet-encrypted in ``api_key_enc`` — plaintext is never persisted.
 -- ``guild_id`` is where polled workouts are imported as lifts and where the feed

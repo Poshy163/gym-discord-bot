@@ -1,5 +1,7 @@
 import {esc, icon, date, dateTime, fmt, localInput, request, configure, toast, dialog, confirmDelete, mutate} from './ui.js';
 import {renderFitness, workoutHistory} from './fitness.js';
+import {renderHealth} from './health.js';
+import {phonePanel} from './phone.js';
 
 const $ = s => document.querySelector(s);
 const view = $('#view');
@@ -189,8 +191,9 @@ function historyPanel(full) {
       return `<tr><td>${dateTime(r.recorded_at)}</td><td>${r.weight_kg.toFixed(2)} kg</td>
         <td>${prev ? delta(r.weight_kg-prev.weight_kg)+' kg':'—'}</td>
         <td>${count ? `<button class="link" data-details="${r.id}">${count} ${count===1?'metric':'metrics'}</button>`:'—'}</td>
-        <td><button class="icon" data-edit="${r.id}" aria-label="Edit weight">${icon('edit')}</button>
-        <button class="icon" data-remove="${r.id}" aria-label="Delete weight">${icon('trash')}</button></td></tr>`;
+        <td>${r.phone ? '<a href="/health" class="link">iPhone</a>' :
+          `<button class="icon" data-edit="${r.id}" aria-label="Edit weight">${icon('edit')}</button>
+          <button class="icon" data-remove="${r.id}" aria-label="Delete weight">${icon('trash')}</button>`}</td></tr>`;
     }).join('')}</tbody></table></div>
     <div class="row"><small>${total} weigh-ins</small><div class="actions">
     <button id="prev" ${page===0?'disabled':''}>Newer</button><button id="next" ${(page+1)*size>=total?'disabled':''}>Older</button></div></div>` :
@@ -369,7 +372,8 @@ async function settingsPage() {
       <div class="actions"><button id="password">Change password</button><form method="post" action="/logout"><button>Sign out</button></form></div>
     </section>
     ${section('Journal settings',['core','webui'])}${section('Local backups',['backup'])}</div>
-    <div class="stack"><section class="panel stack">${heading('Hevy workouts','dumbbell','var(--purple)')}
+    <div class="stack"><section class="panel stack" id="iphone"></section>
+    <section class="panel stack">${heading('Hevy workouts','dumbbell','var(--purple)')}
       <div><strong>${data.hevy.linked?'Hevy linked':'No Hevy account linked'}</strong>
         <small>Last workout sync · ${dateTime(data.hevy.last_synced_at)}</small></div>
       <p class="muted">Only Hevy workouts go to Discord. Use /hevy link in Discord to connect an account.</p>
@@ -379,6 +383,8 @@ async function settingsPage() {
       ${config.worker.state==='running'?'<button id="stop">Stop bridge</button>':''}<button id="mapping-btn">Exercise names</button></div>
     </section>${section('Hevy feed & polling',['hevy'])}${section('Discord connection',['discord','admin'])}
     ${section('Strava credentials',['strava'])}</div></div>`;
+  phonePanel($('#iphone'), data.phone);
+  if(location.hash==='#iphone') $('#iphone').scrollIntoView({block:'start'});
   const on=(id,cb)=>{const el=$('#'+id);if(el) el.onclick=async()=>{try{await cb(el);}catch(err){toast(err.message);}}};
   on('sync',btn=>syncScale(btn));
   on('history',()=>dialog('Import scale history',`<label>Days to look back<input name="days" type="number" min="1" max="90" value="${s.backfill_days||14}" required></label><small>Previously imported readings are skipped.</small>`,
@@ -422,6 +428,7 @@ async function load() {
     $('#status').title=s.error || (s.linked?'Last scale sync · '+dateTime(s.last_synced_at):'Manual entries');
     if(tab==='settings') await settingsPage();
     else if(tab==='training'||tab==='nutrition') renderFitness(view,tab,data);
+    else if(tab==='health') await renderHealth(view,data);
     else renderWeight(tab==='weight');
   } catch(err) {
     view.innerHTML=`<div class="panel stack" role="alert"><h2>Couldn’t load your journal</h2><p>${esc(err.message)}</p><button id="retry">Try again</button></div>`;

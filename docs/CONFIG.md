@@ -18,7 +18,10 @@ scale importer available.
 3. Review the old environment. A saved Discord token can start the Hevy
    bridge immediately. Set `HEVY_DISABLED=1` if you want to keep the
    bridge offline during verification. Remove any legacy public forwards
-   to the retired Strava and Apple Health receiver.
+   to the retired Strava and Apple Health receiver. Container port
+   8080 now serves the [iPhone upload endpoint](APPLE_HEALTH.md).
+   Set `PHONE_WEBHOOK_PORT=0` to disable that listener or choose a
+   different port if already occupied. Keep the dashboard port private.
 4. Start the journal using the [installation instructions](../README.md).
    The old dashboard's session cookies no longer authorize requests.
    Sign in again. If the previous dashboard password was shared, replace

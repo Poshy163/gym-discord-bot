@@ -67,7 +67,7 @@ docker compose up -d
 | Connection | How it works |
 | --- | --- |
 | [Home Assistant](docs/HOME_ASSISTANT.md) | The web app polls only your selected scale and saves measurements locally. |
-| [Apple Health](docs/APPLE_HEALTH.md) | **Training → Import Apple Health** reads a ZIP or XML export on your device. Only selected workout summaries go to your local journal. |
+| [Actually Free Health Data](docs/APPLE_HEALTH.md) | **Settings → iPhone sync** receives automatic workout, route, sleep, activity, heart and weight uploads. Browse daily readings in **Health**. |
 | [Hevy](docs/HEVY.md) | The optional Discord worker keeps `/hevy` commands and the workout feed. Other linked Hevy users can still sync their own workouts. |
 | [Strava](docs/STRAVA.md) | **Training → Sync Strava** refreshes the selected profile's existing link on demand. New authorizations are unavailable. |
 
@@ -82,9 +82,10 @@ Strava history.
 - Discord stats, chat logging, reminders, reactions, member and role
   management, presence, voice tracking and leaderboards are retired.
   Discord now handles Hevy workouts only.
-- The Apple Health receiver, Strava webhook feed, Revo integration and
-  Gemini features are retired. Existing Apple Health workouts remain
-  visible under **Training**. No public callback port is required.
+- The former Discord health receiver, ZIP/XML importer, Strava webhook
+  feed, Revo integration and Gemini features are retired. Existing
+  workouts remain visible under **Training**. The new iPhone webhook
+  writes to the private journal and has a separate upload-only port.
 - The upgrade leaves previous Discord posts, measurements already sent
   to external services and legacy database records in place. Protect the
   database, backups and any weight CSV exports as personal data.

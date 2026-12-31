@@ -1,0 +1,120 @@
+/* Scoped to the local GPS viewer so ordinary journal forms retain their layout. */
+dialog.route-viewer {
+    width:min(920px,calc(100% - 24px));
+    max-width:none;
+    max-height:calc(100dvh - 24px);
+    overscroll-behavior:contain;
+    box-shadow:0 22px 80px #0004;
+}
+.route-head {padding:16px var(--pad);flex-wrap:nowrap}
+.route-head>div {min-width:0;overflow-wrap:anywhere}
+.route-head small {margin-top:3px}
+.route-head button.icon {width:42px;min-height:42px;flex:none}
+.route-map {
+    position:relative;overflow:hidden;isolation:isolate;
+    height:clamp(216px,calc(100dvh - 412px),470px);
+    background:radial-gradient(ellipse at center,color-mix(in srgb,var(--accent) 5%,transparent),transparent 77%),var(--bg);
+    border-block:1px solid var(--line);
+}
+.route-map canvas,.route-profile {touch-action:none;user-select:none;-webkit-user-select:none}
+.route-map canvas {display:block;width:100%;height:100%;cursor:grab}
+.route-map canvas:active {cursor:grabbing}
+.route-map canvas:focus-visible {outline-offset:-3px}
+.route-tools,.route-scale,.route-north {
+    position:absolute;
+    border:1px solid var(--line);
+    background:var(--card);
+    box-shadow:0 3px 12px #0001;
+    border-radius:10px;
+}
+.route-tools {top:12px;right:12px;display:grid}
+.route-tools button {
+    width:42px;min-height:42px;padding:0;background:none;
+    border:0;border-radius:0;font-weight:600;
+}
+.route-tools button:disabled {cursor:default}
+.route-tools button:not(:disabled):hover {background:var(--hover)}
+.route-tools button:first-child {border-radius:9px 9px 0 0}
+.route-tools button:last-child {border-radius:0 0 9px 9px;font-size:.84rem}
+.route-tools button+button {border-top:1px solid var(--line)}
+.route-north,.route-scale {
+    display:grid;justify-items:center;align-items:center;
+    font-size:.77rem;font-weight:600;pointer-events:none;
+}
+.route-north {top:12px;left:12px;width:34px;padding:6px 0}
+.route-north::after {
+    content:"";width:12px;height:16px;background:var(--text);
+    clip-path:polygon(50% 0,100% 100%,50% 73%,0 100%);
+}
+.route-scale {
+    bottom:12px;left:14px;white-space:nowrap;
+    padding:2px 0;background:none;border:none;box-shadow:none;
+    text-shadow:0 0 3px var(--bg),1px 1px 3px var(--bg);
+}
+.route-scale::after {content:"";width:100%;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px}
+.route-marker,.route-probe {
+    position:absolute;pointer-events:none;
+    transform:translate(-50%,-50%);
+}
+.route-start,.route-finish {
+    display:block;width:13px;height:13px;
+    background:var(--accent);border-radius:50%;
+}
+.route-finish {background:var(--amber);border-radius:3px}
+.route-marker {
+    width:18px;height:18px;border:3px solid var(--card);box-shadow:0 0 0 1.5px var(--text);
+}
+.route-probe {
+    width:28px;height:28px;border-radius:50%;
+    border:2px solid var(--purple);
+    box-shadow:0 0 0 5px color-mix(in srgb,var(--purple) 15%,transparent);
+    display:grid;place-items:center;
+}
+.route-probe::after,.route-cursor::after {
+    content:"";width:8px;height:8px;background:var(--purple);border-radius:50%;
+    border:2px solid var(--card);
+}
+.route-info {padding:0 var(--pad) 16px}
+.route-key {gap:4px;min-height:49px}
+.route-key button.link {min-height:42px;color:var(--text)}
+.route-key small,.route-axis small {font-size:.8rem}
+.route-values {display:grid;grid-template-columns:repeat(3,1fr);text-align:center}
+.route-values>div+div {border-left:1px solid var(--line)}
+.route-values strong {font-size:1.24rem;letter-spacing:-.03em;white-space:nowrap}
+.route-values [data-distance] {color:var(--accent)}
+.route-location {
+    display:flex;align-items:center;justify-content:center;gap:6px;
+    margin-top:7px;color:var(--muted);font-size:.84rem;
+}
+.route-location svg {width:15px;height:15px}
+.route-label {margin:14px 0 7px;padding-top:13px;border-top:1px solid var(--line)}
+.route-profile {
+    cursor:crosshair;position:relative;height:clamp(64px,10dvh,96px);
+    border-block:1px solid var(--grid);
+    background:linear-gradient(transparent calc(50% - .5px),var(--grid) 50%,transparent calc(50% + .5px));
+}
+.route-profile svg {display:block;width:100%;height:100%;color:var(--accent);overflow:visible}
+.route-profile.route-flat {height:42px}
+.route-cursor {
+    position:absolute;inset-block:0;pointer-events:none;
+    width:2px;transform:translateX(-50%);background:var(--purple);
+}
+.route-cursor::after {position:absolute;top:var(--dot);left:50%;transform:translate(-50%,-50%)}
+.route-axis {padding-top:4px}
+@media(max-width:540px) {
+    .route-head {padding-block:12px}
+    .route-values {grid-template-columns:1fr 1fr 1.2fr}
+    .route-values strong {font-size:1rem}
+    .route-values small,.route-label small {font-size:.8rem}
+    .route-key small {font-size:.74rem}
+    .route-info {padding-bottom:10px}
+    .route-map {height:clamp(210px,calc(100dvh - 366px),450px)}
+}
+@media(max-width:374px) {
+    .route-info {padding-inline:10px}
+    .route-values strong {font-size:.9rem}
+    .route-key small {display:none}
+}
+@media(max-height:540px) and (orientation:landscape) {
+    .route-map {height:clamp(212px,68dvh,360px)}
+}

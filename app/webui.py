@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import hmac
 import html
+import json
 import logging
 import secrets
 import time
@@ -15,15 +16,19 @@ from urllib.parse import quote
 from aiohttp import web
 from yarl import URL
 
-from . import personal, personal_apple, personal_strava, personal_workouts, targets
+from . import (
+    personal, personal_apple, personal_health, personal_phone, personal_strava,
+    personal_workouts, targets,
+)
 from .personal_scale import PersonalScale
 
 LOG = logging.getLogger("gymbot.webui")
 STATIC = Path(__file__).with_name("static")
+PHONE_RECEIVER = web.AppKey("phone_receiver", web.Application)
 SESSION_COOKIE = "gymdash_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 REMEMBER_SESSION_TTL_SECONDS = 30 * 24 * 3600
-DASHBOARD_TABS = ("overview", "weight", "training", "nutrition", "settings")
+DASHBOARD_TABS = ("overview", "weight", "training", "health", "nutrition", "settings")
 SETTINGS = {
     "DISPLAY_TIMEZONE", "WEBUI_PORT", "MAX_WEIGHT_KG",
     "BACKUP_KEEP", "BACKUP_HOUR", "BACKUP_MINUTE",
@@ -205,6 +210,8 @@ def build_app(
         return personal.owner_id(db)
 
     scale = PersonalScale(db, settings, _owner)
+    health_history = personal_health.DailyHistory()
+    uploading = asyncio.Lock()
 
     async def poll_scale(_app):
         task = asyncio.create_task(scale.poll())
@@ -536,6 +543,7 @@ def build_app(
         data["scale"] = scale.status()
         data["strava"] = personal_strava.status(db, uid)
         data["workout_groups"] = personal_workouts.groups(data)
+        data["phone"] = personal_phone.status(db, uid)
         data["worker"] = supervisor.status()["state"] if supervisor else "not_configured"
         return web.json_response(data)
 
@@ -567,19 +575,82 @@ def build_app(
         count = await personal_strava.sync(db, settings, _uid())
         return web.json_response({"count": count})
 
-    async def apple_import(request: web.Request) -> web.Response:
-        # The archive stays in the browser. Accept only batches of summaries
-        # from the signed-in dashboard, always bound to this journal's owner.
-        uid = _uid()
+    async def phone_settings(request: web.Request) -> web.Response:
+        if request.method == "GET":
+            return web.json_response(personal_phone.status(db, _uid()))
         body = await _json_body(request)
-        result = await asyncio.to_thread(personal_apple.import_workouts, db, uid, body)
-        return web.json_response(result)
+        if uploading.locked():
+            raise web.HTTPConflict(text="An import is running. Try again when it finishes.")
+        return web.json_response(personal_phone.configure(
+            db, _uid(), body.get("action"), body.get("address", "")))
+
+    async def health_upload(request: web.Request) -> web.Response:
+        # The only session-free action is a POST to the named phone route.
+        # Check the secret before reading any body. Never accept URL keys.
+        phone = request.match_info.route.name == "phone-ingest"
+        uid = _owner()
+        if phone and (not _claimed() or uid is None or not personal_phone.authorized(
+                db, uid, request.headers.get("Authorization", ""))):
+            raise web.HTTPUnauthorized(text="Check the Authorization header in your webhook.")
+        if uid is None:
+            raise web.HTTPConflict(text="Choose your personal profile first.")
+        if uploading.locked():
+            raise web.HTTPTooManyRequests(text="Import in progress.", headers={"Retry-After": "2"})
+        limit = (64 if phone else 16) * 1024**2
+        if (request.content_length or 0) > limit:
+            raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=request.content_length)
+        if request.headers.get("Content-Encoding", "identity") != "identity":
+            raise web.HTTPUnsupportedMediaType(text="Send uncompressed JSON.")
+        async with uploading:
+            try:
+                async with asyncio.timeout(60):
+                    raw = await request.clone(client_max_size=limit + 1).read()
+            except TimeoutError:
+                raise web.HTTPRequestTimeout(text="Upload timed out.") from None
+            except web.HTTPRequestEntityTooLarge:
+                return web.json_response({"error": "Use smaller batches or a shorter date range."},
+                                         status=413)
+            try:
+                body = await asyncio.to_thread(json.loads, raw)
+            except (ValueError, RecursionError):
+                raise web.HTTPBadRequest(text="Invalid JSON.") from None
+            del raw
+            if not isinstance(body, dict):
+                raise web.HTTPBadRequest(text="Expected a JSON object.")
+            if phone and body.get("test") is True and body.get("schema") == personal_phone.SCHEMA:
+                personal_phone.record(db, uid, None)
+                return web.json_response({"ok": True, "test": True})
+            result = await asyncio.to_thread(personal_health.ingest, db, uid, body)
+            if phone:
+                personal_phone.record(db, uid, result)
+                # AFHD retries a whole page on non-2xx. A permanently bad
+                # reading must not block the remaining types and later pages.
+                # Counts stay private and accumulate across subsequent pages.
+                skipped = any(result.get(k) for k in ("rejected", "rejected_samples", "rejected_routes"))
+                return web.json_response({"ok": True, "warning": "Check skipped records in Gym Journal."}
+                                         if skipped else {"ok": True})
+            return web.json_response(result)
+
+    async def health_summary(request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(health_history.read, db, _uid(), _display_tz()))
+
+    async def health_day(request: web.Request) -> web.Response:
+        return web.json_response(await asyncio.to_thread(
+            personal_health.day_detail, db, _uid(), _display_tz(),
+            request.query.get("date"), request.query.get("page", "1")))
+
+    async def route_points(request: web.Request) -> web.Response:
+        points = await asyncio.to_thread(personal_apple.get_route, db, _uid(), request.match_info["rid"])
+        if points is None:
+            raise web.HTTPNotFound(text="Route unavailable.")
+        return web.Response(text=await asyncio.to_thread(json.dumps, {"route": points}),
+                            content_type="application/json")
 
     async def asset(request: web.Request) -> web.Response:
         name = request.match_info["name"]
         if name not in {
             "style.css", "ui.js", "fitness.js", "app.js",
-            "apple-import.js", "apple-worker.js", "apple-file.js", "apple-xml.js",
+            "apple-import.js", "phone.js", "routes.js", "routes.css", "health.js", "health.css",
         }:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
@@ -588,7 +659,8 @@ def build_app(
     async def security(request: web.Request, handler):
         try:
             if request.path.startswith("/api/"):
-                _require(request)
+                if request.app is app and request.match_info.route.name != "phone-ingest":
+                    _require(request)
                 if request.method == "POST" and request.content_type != "application/json":
                     raise web.HTTPUnsupportedMediaType(text="Send JSON.")
             resp = await handler(request)
@@ -606,6 +678,11 @@ def build_app(
         return resp
 
     app = web.Application(middlewares=[security])
+    # Both servers share the key checks and upload lock. The tunnel origin
+    # has no session, dashboard, login, health check, or other API routes.
+    receiver = web.Application(middlewares=[security], handler_args={"auto_decompress": False})
+    receiver.router.add_post(personal_phone.UPLOAD_PATH, health_upload, name="phone-ingest")
+    app[PHONE_RECEIVER] = receiver
     app.cleanup_ctx.append(poll_scale)
     app.add_routes([
         web.get("/login", login_get), web.post("/login", login_post),
@@ -617,7 +694,13 @@ def build_app(
         web.get("/api/me", me), web.post("/api/profile", profile),
         web.post("/api/log", log), web.post("/api/scale", scale_action),
         web.post("/api/strava/sync", strava_sync),
-        web.post("/api/apple/import", apple_import),
+        web.post("/api/apple/import", health_upload),
+        web.post(personal_phone.UPLOAD_PATH, health_upload, name="phone-ingest"),
+        web.get("/api/apple/phone", phone_settings),
+        web.post("/api/apple/phone", phone_settings),
+        web.get("/api/apple/routes/{rid}", route_points),
+        web.get("/api/health", health_summary),
+        web.get("/api/health/day", health_day),
         web.get("/api/settings", api_settings), web.post("/api/settings", api_settings_set),
         web.post("/api/settings/apply", api_settings_apply),
         web.get("/api/settings/timezones", api_timezones),
@@ -632,11 +715,10 @@ def build_app(
 async def start_server(
     app: web.Application, host: str, port: int
 ) -> web.AppRunner:
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, host=host, port=port)
     await site.start()
-    LOG.info("Dashboard web server listening on %s:%d", host, port)
     return runner
 
 

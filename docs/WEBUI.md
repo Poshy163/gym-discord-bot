@@ -27,6 +27,7 @@ dashboard password signs out all current sessions.
 | [Overview](#overview) | Review recent progress and today's totals. |
 | [Weight](#weight) | Log weigh-ins, follow composition trends, set a goal and download a CSV. |
 | [Training](#training) | Track lifts, personal bests, goals, cardio programs and workouts. |
+| [Health](#health) | Browse iPhone activity, heart readings, weight and sleep by day. |
 | [Nutrition](#nutrition) | Record meals, reuse saved foods, set targets and review daily totals. |
 | [Settings](#settings) | Manage your profile, scale, time zone, backups and optional integrations. |
 
@@ -71,11 +72,17 @@ chart range. Keep the file private. For a complete restore, use the
 - **Log cardio** records an activity, minutes and effort. **New program**
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.
-- **[Import Apple Health](APPLE_HEALTH.md)** opens the workout picker for
-  a Health export ZIP or `export.xml`. Review new workouts and select
-  the ones to save. Reuse a fresh export whenever you want to catch up.
+- **GPS routes** filters workouts with a saved track. **View route**
+  opens the track and elevation profile locally.
 - **Sync Strava** appears for linked profiles. It fetches up to 100
   recent workouts from the last 90 days.
+
+### Health
+
+Connect [Actually Free Health Data](APPLE_HEALTH.md) under **Settings →
+iPhone sync**. Check the last test and upload there. Select a day and
+a metric in **Health** to see the trend and inspect original readings.
+**Import JSON** also accepts files from the same iPhone app.
 
 ### Nutrition
 
