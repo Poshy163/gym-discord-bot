@@ -85,7 +85,7 @@ from .features import INTEGRATION_COMMANDS
 from . import food_lookup
 from . import gemini_client
 from . import ha_client
-from . import hevy_client
+from . import hevy_client, hevy_feed, hevy_stats
 from .member_names import MemberNames
 from . import nutrition
 from . import protein as protein_mod
@@ -16345,7 +16345,7 @@ async def _hevy_templates(api_key: str) -> dict[str, dict]:
     try:
         fetched = await bot.loop.run_in_executor(None, _fetch)
     except hevy_client.HevyError as exc:
-        LOG.info("Hevy: exercise-template fetch failed: %s", exc)
+        LOG.info("Hevy: exercise-template fetch failed: %s", type(exc).__name__)
         return _HEVY_TEMPLATES
     if fetched:
         _HEVY_TEMPLATES = fetched
@@ -16449,7 +16449,7 @@ async def _hevy_routines(user_id: int, api_key: str) -> dict[str, dict]:
     try:
         fetched = await bot.loop.run_in_executor(None, _fetch)
     except hevy_client.HevyError as exc:
-        LOG.info("Hevy: routine fetch failed for %s: %s", user_id, exc)
+        LOG.info("Hevy: routine fetch failed for %s: %s", user_id, type(exc).__name__)
         return cached[1] if cached else {}
     _HEVY_ROUTINES[user_id] = (now, fetched)
     return fetched
@@ -16872,6 +16872,7 @@ def _hevy_import_workout(
                 summary.get("routine_id"), summary.get("title"),
                 summary.get("start_time"), summary.get("updated_at"),
             )
+            hevy_stats.record(db, user_id, wid, summary)
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Hevy: failed to stamp shape for %s", wid)
 
@@ -17077,6 +17078,7 @@ async def _hevy_apply_event(
             user_id, wid, summary.get("routine_id"), summary.get("title"),
             summary.get("start_time"), new_stamp,
         )
+        hevy_stats.record(db, user_id, wid, summary)
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: failed to re-stamp shape for %s", wid)
     after = db.bests_for_equipment(user_id, old_equips | new_equips, hevy_only=True)
@@ -17125,7 +17127,7 @@ async def _hevy_backfill_shapes(account_row, api_key: str) -> int:
         except hevy_client.HevyAuthError:
             return filled
         except hevy_client.HevyError as exc:
-            LOG.info("Hevy: shape backfill fetch failed for %s: %s", user_id, exc)
+            LOG.info("Hevy: shape backfill fetch failed for %s: %s", user_id, type(exc).__name__)
             return filled  # transient — retry next poll
         if workout is None:
             db.hevy_mark_gone(user_id, wid)  # deleted in Hevy: stop asking
@@ -17135,6 +17137,7 @@ async def _hevy_backfill_shapes(account_row, api_key: str) -> int:
             user_id, wid, summary.get("routine_id"), summary.get("title"),
             summary.get("start_time"), summary.get("updated_at"),
         )
+        hevy_stats.record(db, user_id, wid, summary)
         filled += 1
     if filled:
         LOG.info("Hevy: backfilled %d workout shape(s) for %s", filled, user_id)
@@ -17192,7 +17195,7 @@ async def _hevy_deep_backfill(
         except hevy_client.HevyAuthError:
             return imported_this_pass
         except hevy_client.HevyError as exc:
-            LOG.info("Hevy: deep walk fetch failed for %s: %s", user_id, exc)
+            LOG.info("Hevy: deep walk fetch failed for %s: %s", user_id, type(exc).__name__)
             return imported_this_pass  # cursor unmoved — retry next poll
         fresh = 0
         for workout in workouts:
@@ -17244,10 +17247,7 @@ async def _hevy_deep_backfill(
                     ),
                 )
                 embed.set_footer(text="via Hevy · one-time history import")
-                try:
-                    await feed_channel.send(embed=embed)
-                except discord.HTTPException:  # pragma: no cover
-                    LOG.info("Hevy: deep-walk summary failed to post")
+                await hevy_feed.deliver(db, feed_channel, user_id, "history", embed)
     return imported_this_pass
 
 
@@ -17288,7 +17288,7 @@ async def _hevy_drain_events(
     except hevy_client.HevyAuthError:
         return result
     except hevy_client.HevyError as exc:
-        LOG.info("Hevy: events fetch failed for %s: %s", user_id, exc)
+        LOG.info("Hevy: events fetch failed for %s: %s", user_id, type(exc).__name__)
         return result  # cursor untouched — the next poll retries
 
     events = [
@@ -17344,6 +17344,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
         api_key = hevy_client.decrypt_key(row["api_key_enc"])
     except hevy_client.HevyError:
         LOG.warning("Hevy: unreadable API key for user %s — skipping", user_id)
+        hevy_feed.sync_issue(db, user_id, "unreadable")
         return result
 
     sync_started = datetime.now(timezone.utc)
@@ -17366,9 +17367,11 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     except hevy_client.HevyAuthError:
         LOG.warning("Hevy: API key for user %s was rejected (revoked?)", user_id)
         result["error"] = "auth"
+        hevy_feed.sync_issue(db, user_id, "auth")
         return result
     except hevy_client.HevyError as exc:
-        LOG.info("Hevy: fetch failed for user %s: %s", user_id, exc)
+        LOG.info("Hevy: fetch failed for user %s: %s", user_id, type(exc).__name__)
+        hevy_feed.sync_issue(db, user_id, "fetch")
         result["error"] = "fetch"
         return result
 
@@ -17395,7 +17398,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
         try:
             info = await bot.loop.run_in_executor(None, _profile)
         except hevy_client.HevyError as exc:
-            LOG.info("Hevy: profile fetch failed for %s: %s", user_id, exc)
+            LOG.info("Hevy: profile fetch failed for %s: %s", user_id, type(exc).__name__)
         else:
             db.hevy_set_profile(user_id, info.get("name"), info.get("url"))
             profile_url = info.get("url") or None
@@ -17431,12 +17434,9 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
                 "first": min(starts) if starts else None,
                 "last": max(starts) if starts else None,
             }
-            try:
-                await feed_channel.send(
-                    embed=_hevy_backfill_embed(username, stats),
-                )
-            except discord.HTTPException:  # pragma: no cover - best effort
-                LOG.info("Hevy: failed to post backfill summary for %s", user_id)
+            await hevy_feed.deliver(
+                db, feed_channel, user_id, "backfill", _hevy_backfill_embed(username, stats),
+            )
         else:
             # Every imported workout gets an embed, including ones that produced
             # no lifts. A calisthenics or treadmill session has no weighted set
@@ -17456,15 +17456,14 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
                     number = total - (len(imported) - 1 - offset)
                     if number < 1:
                         number = None
-                try:
-                    await feed_channel.send(
-                        embed=_hevy_workout_embed(
-                            username, r["summary"], r["prs"],
-                            templates, profile_url, routines, number,
-                        ),
-                    )
-                except discord.HTTPException:  # pragma: no cover - best effort
-                    LOG.info("Hevy: failed to post feed embed for %s", user_id)
+                await hevy_feed.deliver(
+                    db, feed_channel, user_id, "workout",
+                    _hevy_workout_embed(
+                        username, r["summary"], r["prs"], templates, profile_url, routines, number,
+                    ), workout_id=r["summary"].get("id"),
+                )
+                # A non-owner summary becomes eligible only after a recorded post.
+                hevy_stats.record(db, user_id, r["summary"].get("id"), r["summary"])
 
     # Apply Hevy-side edits and deletions since the cursor. AFTER the import
     # loop, so a brand-new workout (which also arrives as an "updated" event
@@ -17481,10 +17480,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     result["retracted"] = drained["retracted"]
     if feed_channel is not None:
         for notice in drained["notices"]:
-            try:
-                await feed_channel.send(embed=notice)
-            except discord.HTTPException:  # pragma: no cover - best effort
-                LOG.info("Hevy: failed to post a correction for %s", user_id)
+            await hevy_feed.deliver(db, feed_channel, user_id, "correction", notice)
 
     # Trickle-fill shapes for pre-stamping imports (a few GETs per poll until
     # every historical workout has one and /hevy routines sees full history).
@@ -17536,6 +17532,15 @@ async def hevy_poll() -> None:
 @hevy_poll.before_loop
 async def _hevy_poll_before() -> None:  # pragma: no cover - discord runtime
     await bot.wait_until_ready()
+    channel_id = HEVY_FEED_CHANNEL_ID  # noqa: F821 - installed by _bind_config
+    if channel_id and bot.user and _hevy_enabled():
+        try:
+            found = await asyncio.wait_for(hevy_feed.recover_recent(
+                db, bot.get_channel(channel_id), bot.user.id,
+            ), timeout=15)
+            LOG.info("Hevy feed history linked %d earlier posts", found)
+        except Exception as exc:  # noqa: BLE001 - optional history must never stop the main poll
+            LOG.warning("Hevy feed history unavailable (%s). Continuing with normal sync.", type(exc).__name__)
 
 
 @hevy_group.command(

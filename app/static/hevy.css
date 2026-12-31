@@ -1,0 +1,44 @@
+.hevy-online{--color:var(--accent)}
+.hevy-purple{--color:var(--purple)}
+.hevy-blue{--color:var(--blue)}
+.hevy-warning{--color:var(--amber)}
+.hevy-failed{--color:var(--danger)}
+.tag:is(.hevy-warning,.hevy-blue,.hevy-failed){
+  color:var(--color);background:color-mix(in srgb,currentColor 12%,transparent)
+}
+.hevy-metrics .panel{display:flex;flex-direction:column;gap:5px}
+.hevy-metrics .stat{margin-top:auto;padding-top:10px}
+.hevy-metrics .panel:first-child .stat{color:var(--color);font-size:1.45rem}
+.hevy-accounts>small{margin-top:4px}
+.hevy-account,.hevy-event{
+  display:grid;align-items:center;gap:12px;padding:15px 0;border-top:1px solid var(--line);font-size:.92rem
+}
+.hevy-account{grid-template-columns:1.1fr .9fr 1fr 1fr auto}
+.hevy-account:first-of-type{margin-top:15px}
+.hevy-account:last-of-type,.hevy-event:last-child{padding-bottom:0}
+.hevy-account>div{min-width:0}
+.hevy-account>div:last-child{text-align:right}
+.hevy-account .tag{margin-bottom:3px}
+.hevy-filter label{width:min(100%,230px);color:var(--muted);font-size:.85rem}
+.hevy-filter select{color:var(--text)}
+.hevy-activity{align-items:start}
+.hevy-events>.row{margin:0 0 14px}
+.hevy-events>.row h3{font-size:1.08rem}
+.hevy-event{grid-template-columns:minmax(0,1fr) auto}
+.hevy-event h3{margin:2px 0}
+.hevy-event:not(.hevy-import)>div+div{display:grid;justify-items:end;gap:4px}
+.hevy-import{row-gap:4px}
+.hevy-import>small,.hevy-stats{grid-column:1/-1}
+.hevy-stats{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:.87rem;color:var(--text)}
+.hevy-events details{border-top:1px solid var(--line)}
+.hevy-events summary{cursor:pointer;color:var(--accent);font-size:.9rem;padding:12px 0 0}
+.hevy-events details[open] summary{padding-bottom:12px}
+@media(max-width:1040px){
+  .hevy-account{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .hevy-account>div:first-child{grid-column:1/-1}
+  .hevy-account>div:last-child{text-align:left;grid-column:2;grid-row:2}
+}
+@media(max-width:540px){
+  .hevy-filter label{width:100%}
+  .hevy-metrics .panel:first-child .stat{font-size:1.2rem}
+}

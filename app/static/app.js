@@ -1,5 +1,6 @@
 import {esc, icon, date, dateTime, fmt, localInput, request, configure, toast, dialog, confirmDelete, mutate} from './ui.js';
 import {renderFitness, workoutHistory} from './fitness.js';
+import {renderHevy} from './hevy.js';
 import {renderHealth} from './health.js';
 import {mapboxCredit} from './street-map.js';
 import {phonePanel} from './phone.js';
@@ -385,7 +386,7 @@ async function settingsPage() {
     </section>
     ${section('Journal settings',['core','webui'])}${section('Local backups',['backup'])}</div>
     <div class="stack"><section class="panel stack" id="iphone"></section>
-    <section class="panel stack">${heading('Hevy workouts','dumbbell','var(--purple)')}
+    <section class="panel stack" id="hevy"><div class="row">${heading('Hevy workouts','dumbbell','var(--purple)')}<a class="link" href="/hevy">View feed</a></div>
       <div><strong>${data.hevy.linked?'Hevy linked':'No Hevy account linked'}</strong>
         <small>Last workout sync · ${dateTime(data.hevy.last_synced_at)}</small></div>
       <p class="muted">Only Hevy workouts go to Discord. Use /hevy link in Discord to connect an account.</p>
@@ -396,7 +397,7 @@ async function settingsPage() {
     </section>${section('Hevy feed & polling',['hevy'])}${section('Discord connection',['discord','admin'])}
     ${section('Strava & Mapbox',['strava'])}</div></div>`;
   phonePanel($('#iphone'), data.phone);
-  if(location.hash==='#iphone') $('#iphone').scrollIntoView({block:'start'});
+  if(['#iphone','#hevy'].includes(location.hash)) $(location.hash).scrollIntoView({block:'start'});
   const on=(id,cb)=>{const el=$('#'+id);if(el) el.onclick=async()=>{try{await cb(el);}catch(err){toast(err.message);}}};
   on('sync',btn=>syncScale(btn));
   on('history',()=>dialog('Import scale history',`<label>Days to look back<input name="days" type="number" min="1" max="90" value="${s.backfill_days||14}" required></label><small>Previously imported readings are skipped.</small>`,
@@ -457,6 +458,7 @@ async function load() {
     $('#status').title=s.error || (s.linked?'Last scale sync · '+dateTime(s.last_synced_at):'Manual entries');
     if(tab==='settings') await settingsPage();
     else if(tab==='training'||tab==='nutrition') renderFitness(view,tab,data);
+    else if(tab==='hevy') await renderHevy(view);
     else if(tab==='health') await renderHealth(view,data);
     else renderWeight(tab==='weight');
   } catch(err) {

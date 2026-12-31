@@ -55,7 +55,7 @@ def _heart_rate(conn, uid, start, end):
     }
 
 
-def details(db: Database, uid: int, rid: str) -> dict | None:
+def details(db: Database, uid: int, rid: str, *, include_heart: bool = True) -> dict | None:
     """Only the stored workout attached to this owner's route determines the interval."""
     if not isinstance(rid, str) or not re.fullmatch("[0-9a-f]{32}", rid):
         return None
@@ -86,4 +86,6 @@ def details(db: Database, uid: int, rid: str) -> dict | None:
         # A device's display name can contain its owner's name.
         source = (row["source_name"] or "").casefold()
         workout["source_name"] = next((s for s in _SOURCES if s.casefold() in source), None)
+        if not include_heart:
+            return {"workout": workout}
         return {"workout": workout, "heart_rate": _heart_rate(conn, uid, start.timestamp(), end.timestamp())}

@@ -192,8 +192,10 @@ input[type=file]::file-selector-button{border:none;border-radius:5px;background:
   .identity{border:none;padding:0;margin:0}.identity div{display:none}
   .brand{font-size:1.24rem;padding:0}.brand img{width:31px;height:31px}
   nav{position:fixed;inset:auto 0 0;display:flex;gap:0;padding:6px 5px calc(7px + env(safe-area-inset-bottom));z-index:5;background:var(--side);border-top:1px solid var(--line)}
-  nav a{font-size:clamp(.63rem,2.8vw,.72rem);flex:1;min-width:0;flex-direction:column;gap:5px;justify-content:center;padding:7px 1px}
+  nav a{font-size:clamp(.57rem,2.48vw,.72rem);flex:1;min-width:0;flex-direction:column;gap:5px;justify-content:center;padding:7px 1px}
   nav a[aria-current]{background:transparent}
+  nav a[href="/hevy"]{flex:.79}
+  nav a[href="/overview"], nav a[href="/nutrition"]{flex:1.14}
   .workspace{padding:0 15px calc(95px + env(safe-area-inset-bottom))}
   header{min-height:61px;font-size:.81rem}
   .status{font-size:.76rem;margin-right:2px}

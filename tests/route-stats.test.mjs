@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
     detailsMarkup, kilometreSplits, pace, pointMetrics, pulseLabel, speedLabel, workoutStats,
 } from '../app/static/route-stats.js';
+import {prepareTrack} from '../app/static/routes.js';
 
 const iso = seconds => new Date(Date.UTC(2025, 0, 1, 23, 59, 50) + seconds * 1000).toISOString();
 const point = (seconds, d, gap = false) => ({t: iso(seconds), d, gap});
@@ -77,6 +78,28 @@ test('a GPS break invalidates only the affected split and equal timestamps give 
     assert.deepEqual(splits.map(s => s.speed), [null, 18, 18]);
     assert.deepEqual(kilometreSplits([point(0, 0), point(0, 1000)]),
         [{index: 1, distance: 1000, time: null, speed: null}]);
+});
+
+test('a kilometre crossed during a long pause has no reliable time on either side', () => {
+    // The GPS resumes ten metres away. The map can keep this small drift,
+    // but no sample tells us when during the stop the kilometre was reached.
+    const route = [[0, 0], [60, 995], [290, 1005], [350, 2005], [410, 3005]];
+    const {points, total} = prepareTrack(route.map(([seconds, metres]) =>
+        ({t: iso(seconds), lat: 0, lon: metres / 111195.08})));
+    assert.equal(points[2].gap, false);
+    const splits = kilometreSplits(points);
+    assert.deepEqual(splits.slice(0, 2).map(s => [s.time, s.speed]), [[null, null], [null, null]]);
+    assert.ok(Math.abs(splits[2].time - 60) < 0.001);
+    assert.ok(Math.abs(splits.reduce((d, s) => d + s.distance, 0) - total) < 0.001);
+});
+
+test('a large relocation at an equal timestamp cannot inflate peak or split speed', () => {
+    const points = [point(0, 0), point(10, 20), point(10, 1020), point(20, 1040),
+        point(80, 2000), point(140, 3000)];
+    assert.equal(pointMetrics(points), 7.2);
+    assert.equal(points[2].speed, null);
+    assert.equal(points[3].speed, 7.2);
+    assert.deepEqual(kilometreSplits(points).map(s => s.time), [null, null, 60]);
 });
 
 test('workout averages use active duration and reported heart rate before falling back to samples', () => {

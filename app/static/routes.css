@@ -1,7 +1,16 @@
 /* Scoped to the local GPS viewer so ordinary journal forms retain their layout. */
 .route-privacy {display:flex;flex-wrap:wrap;align-items:center;gap:5px 15px}
-.route-privacy label {font-weight:550;cursor:pointer;min-height:32px}
 .route-privacy small {font-size:.8rem}
+[data-gps-results] {padding:14px 16px;background:var(--soft);border-radius:12px;overflow-wrap:anywhere}
+[data-gps-results] summary {color:var(--accent)}
+[data-gps-results] ul {padding:0;margin:0;max-height:23rem;overflow:auto}
+[data-gps-results] li {display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid var(--line);padding:10px 0;font-size:.9rem}
+[data-gps-results] li:first-child {margin-top:10px}
+[data-gps-results] li button {flex:none;background:var(--card);padding-inline:10px}
+.route-info .route-quality {border-bottom:1px solid var(--line);font-size:.88rem;padding:12px 0}
+.route-quality summary {color:var(--amber);line-height:1.5;white-space:normal}
+.route-quality p {color:var(--muted);margin-top:7px}
+.route-quality button.link {font-size:inherit;min-height:34px}
 dialog.route-viewer {
     width:min(1140px,calc(100% - 32px));
     max-width:none;

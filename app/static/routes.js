@@ -2,17 +2,7 @@ import {dateTime, duration, esc, fmt, icon, request} from './ui.js';
 import {analyzeTrack, distanceMetres} from './track.js';
 import {createStreetMap, mapboxCredit} from './street-map.js';
 import {detailsMarkup, pace, pointMetrics, pulseLabel, speedLabel, workoutStats} from './route-stats.js';
-
-const preference = 'gym.offlineRoutes';
-let offline;
-export function privateRoutes() {
-    if (offline != null) return offline;
-    try { return localStorage.getItem(preference) === '1'; } catch { return false; }
-}
-export function setPrivateRoutes(value) {
-    offline = value;
-    try { localStorage.setItem(preference, value ? '1' : '0'); } catch { /* session only */ }
-}
+import {checkMarkup, inspectRecording} from './route-check.js';
 
 const R = 6371008.8; // Mean Earth radius in metres
 const rad = Math.PI / 180;
@@ -173,20 +163,8 @@ function drawMap(canvas, path, view, streetMap, track) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     const metres = ruler(scale), step = metres * scale;
-    ctx.beginPath();
-    for (let i = x % step; i < width; i += step) {
-        ctx.moveTo(i, 0);
-        ctx.lineTo(i, height);
-    }
-    for (let i = y % step; i < height; i += step) {
-        ctx.moveTo(0, i);
-        ctx.lineTo(width, i);
-    }
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = style.getPropertyValue('--grid');
-    ctx.stroke();
     ctx.save();
-    const status = streetMap?.draw(ctx, view, style);
+    const status = streetMap.draw(ctx, view, style);
     ctx.restore();
     ctx.save();
     ctx.translate(x, y);
@@ -257,9 +235,9 @@ export function renderViewer(track, apple, heart = {}) {
     const {area, line} = profilePaths(track);
     const {points, gaps, omitted} = track;
     const height = !!line;
-    const discrepancy = apple.distance_m > 0 && Math.abs(track.total - apple.distance_m) / apple.distance_m > .10;
+    const check = inspectRecording(track, apple);
     const changes = [
-        gaps && `${gaps} recording gap${gaps === 1 ? '' : 's'} excluded`,
+        gaps && `${gaps} break${gaps === 1 ? '' : 's'} excluded`,
         omitted && `${omitted} isolated GPS spike${omitted === 1 ? '' : 's'} hidden`,
     ].filter(Boolean);
     return `<div class="route-map">
@@ -268,7 +246,6 @@ export function renderViewer(track, apple, heart = {}) {
         <div class="route-layers" role="group" aria-label="Map layer">
             <button data-layer="street">Street</button>
             <button data-layer="satellite">Satellite</button>
-            <button data-layer="grid" title="No online map">Grid</button>
         </div>
         <div class="route-scale"></div>
         <a class="route-credit" data-osm hidden href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors</a>
@@ -291,7 +268,7 @@ export function renderViewer(track, apple, heart = {}) {
             <div><small>Est. ascent</small><strong>${elevation(track.ascent)}</strong></div>
             <div><small>Est. descent</small><strong>${elevation(track.descent)}</strong></div>
         </div>
-        ${discrepancy ? `<small class="route-caution">GPS is ${distance(Math.abs(track.total - apple.distance_m))} ${track.total < apple.distance_m ? 'shorter' : 'longer'} than the workout. ${points.length < 20 ? 'Only ' + points.length + ' GPS points were recorded.' : 'The recorded path may be incomplete or affected by drift.'}</small>` : ''}
+        ${checkMarkup(check)}
         <div class="route-graph">
             <div class="profile-options" role="group" aria-label="Profile metric">
                 ${height ? '<button data-plot="alt">Elevation</button>' : ''}
@@ -336,7 +313,7 @@ export function renderViewer(track, apple, heart = {}) {
             <summary>${points.length.toLocaleString()} GPS point${points.length === 1 ? '' : 's'}${changes.length ? ' · ' + changes.join(' · ') : ' · About this track'}</summary>
             <small>GPS distance sums recorded segments. Gaps can make it differ from the workout distance. Ascent and descent ignore small elevation changes. Replay follows distance, skipping gaps.</small>
             <small>Average pace and speed use workout distance and duration. Point speed and pace use a short GPS window. Heart rate shows the closest reading within 15 seconds. Missing values stay blank.</small>
-            <small>Street and EOX maps share your IP, site origin and visible area. Mapbox sees the server IP and area. Only the journal draws the track. Grid stops new requests. Choose Open routes offline in Training to start on the grid.</small>
+            <small>Street and EOX maps share your IP, site origin and visible area. Mapbox sees the server IP and area. Only the journal draws the track. Use Check GPS in Training to review recordings without loading maps.</small>
         </details>
     </div>`;
 }
@@ -398,7 +375,7 @@ function mount(panel, track, apple, heart, satelliteProvider) {
         if (layer === name) return;
         streetMap?.destroy();
         layer = name;
-        streetMap = name === 'grid' ? null : createStreetMap(track, () => redraw(view), name);
+        streetMap = createStreetMap(track, () => redraw(view), name);
         const satellite = name === 'mapbox' || name === 'eox';
         for (const button of layers) button.setAttribute('aria-pressed', String(button.dataset.layer === (satellite ? 'satellite' : name)));
         find('[data-osm]').hidden = name !== 'street';
@@ -438,6 +415,7 @@ function mount(panel, track, apple, heart, satelliteProvider) {
     for (const btn of plots) btn.onclick = () => chooseProfile(btn.dataset.plot);
     for (const btn of panel.querySelectorAll('[data-split]')) btn.onclick = () => {
         pause();
+        if (btn.hasAttribute('data-fast') && find('[data-plot="speed"]')) chooseProfile('speed');
         inspect(Number(btn.dataset.split));
         const info = find('.route-info');
         if (info.scrollHeight > info.clientHeight) info.scrollTop = 0;
@@ -589,7 +567,7 @@ function mount(panel, track, apple, heart, satelliteProvider) {
     };
 
     fit();
-    setLayer(privateRoutes() ? 'grid' : 'street');
+    setLayer('street');
     if (plots.length) chooseProfile(plots[0].dataset.plot);
     inspect(0);
     probe.hidden = true;

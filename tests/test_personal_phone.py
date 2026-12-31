@@ -96,6 +96,9 @@ def test_phone_upload_is_write_only_idempotent_and_revocable(tmp_path):
                 assert track["workout"]["max_heart_rate"] == 125
                 assert track["heart_rate"]["samples"] == []
                 assert track["satellite_provider"] == "eox"
+                check = await (await client.get(url + "?check=1")).json()
+                assert "heart_rate" not in check
+                assert check["route"] == track["route"] and check["workout"] == track["workout"]
                 assert (await client.get("/api/apple/routes/bad")).status == 404
                 summary = await (await client.get("/api/health")).json()
                 assert summary["samples"] == 1 and summary["days"][0]["steps"] == 1234
@@ -166,7 +169,8 @@ def test_tunnel_serves_only_the_authenticated_upload():
                 assert "https://tiles.maps.eox.at" in policy and "api.mapbox.com" not in policy
                 assert "default-src 'self'" in policy and "connect-src *" not in policy
                 assert response.headers["Referrer-Policy"] == "no-referrer"
-                for name in ("track.js", "street-map.js", "routes.js", "route-stats.js", "mapbox-logo.svg"):
+                for name in ("track.js", "street-map.js", "routes.js", "route-stats.js", "route-check.js",
+                             "hevy.js", "hevy.css", "mapbox-logo.svg"):
                     assert (await journal.get("/static/" + name)).status == 200
                     assert (await tunnel.get("/static/" + name)).status == 404
                 for bad in ("http://example.org", "https://a:b@host", "exam ple.org",

@@ -55,12 +55,13 @@ Your selected profile owns the uploads. Nothing from this connection is posted t
 
 - **Training** groups recordings with compatible Hevy and Strava workouts.
   Older matching iPhone workouts can gain missing route and heart data.
-  **GPS routes → View route** opens a street map with selectable satellite
-  imagery, elevation, speed, splits and available heart readings.
-  **Show coordinates** reveals the selected point. Online maps share the
-  area viewed with the provider. Check **Open routes offline** in Training
-  first to keep the view local. See [map settings and privacy](WEBUI.md#training).
-  Only workouts with recorded, permitted GPS have tracks.
+  **Check GPS** reviews all tracks locally without loading map tiles.
+  It flags breaks and distance differences over 10%, shows late starts
+  and suggests possible pauses. Open a result or use **GPS routes → View
+  route** to inspect the track, elevation, speed, splits and heart readings.
+  **Street** and **Satellite** maps share the area viewed with the provider.
+  See [map settings and privacy](WEBUI.md#training). Only workouts with
+  recorded, permitted GPS have tracks.
 - **Health** covers steps, active energy, exercise minutes, heart rate,
   resting heart rate, heart rate variability, sleep stages and body weight.
   Open a day to see original readings. Daily totals estimate overlaps by

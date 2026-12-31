@@ -28,9 +28,9 @@ export function analyzeTrack(route) {
         // Allow one second for timestamp rounding and generous speed for
         // descents or fast sports. Equal timestamps alone give no speed.
         const tooFast = seconds > 0 && metres > Math.max(100, 55 * (seconds + 1));
-        jump[i] = tooFast || (!(seconds > 0) && metres > 1000);
+        jump[i] = tooFast || (seconds === 0 && metres > 100);
         pause[i] = seconds >= 90;
-        if (tooFast || (pause[i] && metres > 30)) breaks.add(i);
+        if (jump[i] || (pause[i] && metres > 30)) breaks.add(i);
     }
     for (let i = 1; i + 1 < n; i++) {
         // Only an isolated trip out and back is an outlier. Keep the ends

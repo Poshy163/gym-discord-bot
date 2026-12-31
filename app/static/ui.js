@@ -2,6 +2,7 @@
 const paths = {
   route:'M7 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0ZM7 6h10a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h10m5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z',
   upload:'M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5',
+  hevy:'M3 12h3l3-7 5 14 3-7h4M3 5v14M21 5v14',
   home: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   scale: 'M7 3h10q4 0 4 4v10q0 4-4 4H7q-4 0-4-4V7q0-4 4-4ZM7 9q5-4 10 0l-2 3q-3-2-6 0zM12 11l1-3',
   dumbbell: 'M6 6v12H3V6zM18 6h3v12h-3zM9 4v16H6V4zM15 4h3v16h-3zM9 12h6M1 12h2M21 12h2',

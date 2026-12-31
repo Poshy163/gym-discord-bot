@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    prepareTrack, profileIndex, profilePaths, fitView, resizeView, moveView, ruler, nearestSample, showRoute, renderViewer, privateRoutes, setPrivateRoutes,
+    prepareTrack, profileIndex, profilePaths, fitView, resizeView, moveView, ruler, nearestSample, showRoute, renderViewer,
 } from '../app/static/routes.js';
 
 const near = (a, b, epsilon = 1e-6) => assert.ok(Math.abs(a - b) < epsilon, `${a} ≉ ${b}`);
 const point = (lat, lon, alt) => ({lat, lon, alt, t: '2024-03-12T13:30:00Z'});
-const sample = [point(-30, 130, 38), point(-30, 130.001, 42), point(-29.997, 130.001, 40)];
+const sample = [point(-30, 130, 38), point(-30, 130.001, 42), {...point(-29.997, 130.001, 40), t:'2024-03-12T13:30:12Z'}];
 const screen = (p, view) => ({x: view.x + p.x * view.scale, y: view.y + p.y * view.scale});
 
 test('projects north up and east right, with real distances and a common metric scale', () => {
@@ -27,7 +27,8 @@ test('projects north up and east right, with real distances and a common metric 
 });
 
 test('crosses the date line by the short path in each direction', () => {
-    const track = prepareTrack([point(0, 179.999), point(0, -179.999), point(0, 179.999)]);
+    const track = prepareTrack([point(0, 179.999), point(0, -179.999), point(0, 179.999)]
+        .map((p,i) => ({...p, t:new Date(10000*i).toISOString()})));
     near(track.width, 222.39, 0.01);
     near(track.total, 444.78, 0.01);
     near(track.points[0].x, track.points[2].x);
@@ -49,7 +50,7 @@ test('map and elevation inspection land on the same recorded points at unequal i
 });
 
 test('profile has gaps for missing elevation and keeps negative and zero readings', () => {
-    const track = prepareTrack([point(0, 0, -6), point(0, 1, 0), point(0, 2), point(0, 3, 8), point(0, 4, 2)]);
+    const track = prepareTrack([point(0, 0, -6), point(0, .0001, 0), point(0, .0002), point(0, .0003, 8), point(0, .0004, 2)]);
     assert.equal(track.low, -6);
     assert.equal(track.high, 8);
     const {area, line} = profilePaths(track);
@@ -183,26 +184,10 @@ test('loads the encoded route ID once and discards late replies on close', async
     assert.ok(modal.innerHTML.includes('&lt;b&gt;Ride&lt;/b&gt;'));
 });
 
-test('routes default to online maps with a persistent browser opt-out', t => {
-    const previous = globalThis.localStorage;
-    const store = new Map();
-    globalThis.localStorage = {getItem: key => store.get(key), setItem: (k,v) => store.set(k,v)};
-    t.after(() => {
-        setPrivateRoutes(false);
-        if (previous) globalThis.localStorage = previous;
-        else delete globalThis.localStorage;
-    });
-    assert.equal(privateRoutes(), false);
-    setPrivateRoutes(true);
-    assert.equal(privateRoutes(), true);
-    assert.equal(store.get('gym.offlineRoutes'), '1');
-    setPrivateRoutes(false);
-    assert.equal(store.get('gym.offlineRoutes'), '0');
-});
-
 test('route controls show recorded metrics only and a single fix stays inspectable', () => {
     const html = renderViewer(prepareTrack([point(1, 2)]), {});
-    for (const layer of ['street', 'satellite', 'grid']) assert.ok(html.includes('data-layer="' + layer + '"'));
+    for (const layer of ['street', 'satellite']) assert.ok(html.includes('data-layer="' + layer + '"'));
+    assert.doesNotMatch(html, /data-layer="grid"|Open routes offline/);
     assert.doesNotMatch(html, /data-plot=|undefined|Infinity|NaN/);
     assert.match(html, /data-play disabled/);
     const track = prepareTrack([sample[0], {...sample[1], t: '2024-03-12T13:30:10Z'}]);

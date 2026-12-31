@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import config as _config
+from . import hevy_stats
 from . import targets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -792,6 +793,30 @@ CREATE TABLE IF NOT EXISTS hevy_imported (
     PRIMARY KEY (user_id, workout_id)
 );
 
+-- Feed delivery is independent of imports. A backfill can publish one post
+-- for many workouts, and an import with no feed configured publishes none.
+-- Keep only delivery metadata. Workout titles come from the import ledger.
+CREATE TABLE IF NOT EXISTS hevy_feed_post (
+    id          INTEGER PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES hevy_account(user_id) ON DELETE CASCADE,
+    workout_id  TEXT,
+    kind        TEXT NOT NULL CHECK(kind IN ('workout', 'backfill', 'history', 'correction')),
+    status      TEXT NOT NULL CHECK(status IN ('sent', 'failed')),
+    at          TEXT NOT NULL,
+    guild_id    INTEGER,
+    channel_id  INTEGER,
+    message_id  INTEGER UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_hevy_feed_post_recent ON hevy_feed_post (at, id);
+CREATE INDEX IF NOT EXISTS idx_hevy_feed_post_user ON hevy_feed_post (user_id, workout_id);
+
+-- Current problem only. An error message may contain a URL or key, so only
+-- accept a short code and clear it on success, re-link or unlink.
+CREATE TABLE IF NOT EXISTS hevy_sync_issue (
+    user_id INTEGER PRIMARY KEY REFERENCES hevy_account(user_id) ON DELETE CASCADE,
+    code    TEXT NOT NULL CHECK(code IN ('auth', 'fetch', 'unreadable'))
+);
+
 -- Hevy's exercise catalogue mapped onto the bot's equipment vocabulary. One
 -- row per exercise template, global — the catalogue is shared across accounts
 -- and custom templates carry their own unique ids. ``equipment`` starts as
@@ -1066,7 +1091,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
     ON web_sessions (expires_at);
-"""
+""" + hevy_stats.SCHEMA
 
 
 class _Keep:
@@ -4244,6 +4269,7 @@ class Database:
                 (user_id, guild_id, api_key_enc, hevy_username,
                  _normalize_iso(None)),
             )
+            c.execute("DELETE FROM hevy_sync_issue WHERE user_id=?", (user_id,))
 
     def hevy_get(self, user_id: int) -> sqlite3.Row | None:
         with self._conn() as c:
@@ -4256,8 +4282,7 @@ class Database:
             return list(c.execute("SELECT * FROM hevy_account"))
 
     def hevy_unlink(self, user_id: int) -> bool:
-        """Remove a linked Hevy account and its import history. Returns True if a
-        row existed."""
+        """Remove the account, its feed records (by cascade) and its imports."""
         with self._conn() as c:
             cur = c.execute(
                 "DELETE FROM hevy_account WHERE user_id = ?", (user_id,)
@@ -4267,12 +4292,55 @@ class Database:
             )
             return (cur.rowcount or 0) > 0
 
+    def hevy_record_post(
+        self, user_id: int, *, kind: str, status: str,
+        guild_id: int | None = None, channel_id: int | None = None,
+        message_id: int | None = None, workout_id: str | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        """Record a Hevy feed result once per Discord message.
+
+        A missing message ID is expected on failure. Ignore duplicate history
+        reads and users who unlinked while the worker was awaiting Discord.
+        Only store workout IDs matched to that account's own import ledger.
+        """
+        def snowflake(value: int | None) -> int | None:
+            return value if type(value) is int and 0 < value < 2**63 else None
+
+        with self._conn() as c:
+            cur = c.execute("""
+                INSERT OR IGNORE INTO hevy_feed_post
+                    (user_id, workout_id, kind, status, at, guild_id, channel_id, message_id)
+                SELECT a.user_id, h.workout_id, ?, ?, ?, ?, ?, ?
+                FROM hevy_account a
+                LEFT JOIN hevy_imported h ON h.user_id=a.user_id AND h.workout_id=?
+                WHERE a.user_id=?
+            """, (kind, status, _normalize_iso(at), snowflake(guild_id),
+                  snowflake(channel_id), snowflake(message_id) if status == "sent" else None,
+                  workout_id, user_id))
+            return cur.rowcount > 0
+
+    def hevy_sync_issue(self, user_id: int, code: str | None) -> None:
+        """Remember a fixed sync outcome for an account that is still linked."""
+        if code not in (None, "auth", "fetch", "unreadable"):
+            raise ValueError("Unknown Hevy sync issue.")
+        with self._conn() as c:
+            if code is None:
+                c.execute("DELETE FROM hevy_sync_issue WHERE user_id=?", (user_id,))
+            else:
+                c.execute("""
+                    INSERT INTO hevy_sync_issue (user_id, code)
+                    SELECT user_id, ? FROM hevy_account WHERE user_id=?
+                    ON CONFLICT(user_id) DO UPDATE SET code=excluded.code
+                """, (code, user_id))
+
     def hevy_mark_synced(self, user_id: int, at: datetime | None = None) -> None:
         with self._conn() as c:
             c.execute(
                 "UPDATE hevy_account SET last_synced_at = ? WHERE user_id = ?",
                 (_normalize_iso(at), user_id),
             )
+            c.execute("DELETE FROM hevy_sync_issue WHERE user_id=?", (user_id,))
 
     def hevy_set_profile(
         self, user_id: int, username: str | None, profile_url: str | None,

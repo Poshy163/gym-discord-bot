@@ -26,7 +26,8 @@ dashboard password signs out all current sessions.
 | --- | --- |
 | [Overview](#overview) | Review recent progress and today's totals. |
 | [Weight](#weight) | Log weigh-ins, follow composition trends, set a goal and download a CSV. |
-| [Training](#training) | Track lifts, personal bests, goals, cardio programs and workouts. |
+| [Training](#training) | Track lifts, goals, cardio and workouts. Check GPS recordings and inspect maps. |
+| [Hevy](#hevy) | Check linked accounts, workout imports and Discord feed delivery. |
 | [Health](#health) | Browse iPhone activity, heart readings, weight and sleep by day. |
 | [Nutrition](#nutrition) | Record meals, reuse saved foods, set targets and review daily totals. |
 | [Settings](#settings) | Manage your profile, scale, time zone, backups and optional integrations. |
@@ -72,13 +73,20 @@ chart range. Keep the file private. For a complete restore, use the
 - **Log cardio** records an activity, minutes and effort. **New program**
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.
-- **GPS routes** filters workouts with a saved track. **View route**
-  opens the private track and elevation profile. The arrows follow the
+- Under **Workout history**, select **Check GPS** to review all saved tracks
+  locally, even when the list is filtered. The check loads no map tiles.
+  It flags breaks, isolated spikes and distances more than 10% above or
+  below the workout distance. Results can show how late GPS started or how
+  early it ended. **Likely paused** means the long gaps roughly match the
+  difference between elapsed time and workout duration. The check cannot
+  confirm a pause or recover missing points.
+- Choose **View route** from a result or use **GPS routes** to filter
+  the workout list first. The arrows follow the
   recording. Tap the map or drag across the elevation chart to inspect a
   point. **Replay** moves along the distance in about 30 seconds. Use **Fit**
   to reset the view. Coordinates stay hidden until you reveal them.
-- Workout distance comes from your watch. GPS distance adds the distances
-  between recorded points and excludes gaps and isolated spikes. Estimated
+- **Workout distance** is the total reported by the recording app. **GPS
+  distance** sums recorded segments, excluding gaps and isolated spikes. Estimated
   ascent and descent ignore small reversals below three metres. These
   display calculations leave the original samples intact.
 - Use **Elevation**, **Heart rate** or **Speed** to change the chart. Heart
@@ -92,19 +100,28 @@ chart range. Keep the file private. For a complete restore, use the
   to see [Mapbox Satellite Streets](https://docs.mapbox.com/api/maps/static-tiles/)
   with road labels. It reuses the server's Mapbox token under **Settings →
   Strava & Mapbox**. Use **Preview Mapbox** there to test one Sydney
-  Harbour tile without opening a private route. No Strava account or sync is required. The server
-  requests visible tiles, which count toward [Mapbox usage](https://www.mapbox.com/pricing).
+  Harbour tile without opening a private route. No Strava account or sync
+  is required. The server requests visible tiles, which count toward
+  [Mapbox usage](https://www.mapbox.com/pricing).
   The [Mapbox logo](https://docs.mapbox.com/help/dive-deeper/attribution/)
   is served locally for attribution. Without a token, **Satellite** uses
   [EOxCloudless 2025](https://cloudless.eox.at/license-non-commercial)
   for personal, non-commercial use. If Mapbox fails, choose **Try EOX imagery**.
 - Online providers see the visible area. Street and EOX tiles load from your
   browser and share your IP and site origin. Mapbox sees the server IP.
-  The route line and health readings stay local. **Grid** stops new tile
-  requests. In Training, check **Open routes offline** before opening a
-  route to start on the local grid every time in this browser.
+  The journal draws the route and health readings locally. Use **Check GPS**
+  without opening a map to keep the area private.
 - **Sync Strava** appears for linked profiles. It fetches up to 100
   recent workouts from the last 90 days.
+
+### Hevy
+
+Open **Hevy** (`/hevy`) to check the optional Discord bridge, linked accounts,
+last sync, imports and recent posts. **Refresh** reads saved records without
+testing keys or starting a sync. Use **Filter by account** to narrow the
+two recent lists. One history post can cover many imports, and a workout
+can import without a post. See [Hevy activity](HEVY.md#dashboard-activity)
+for visibility, totals and history limits.
 
 ### Health
 
@@ -133,9 +150,6 @@ remain available and the latest weight correction still wins. Expand the
 date lists to investigate. Training, weight and nutrition are event logs, so
 a break between entries alone does not indicate failed delivery. These checks
 use the local journal and cannot recover records absent from the phone upload.
-
-Routes with a GPS length more than 10% above or below the reported distance
-show the difference for review. Both values remain unchanged.
 
 ### Nutrition
 

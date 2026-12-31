@@ -22,6 +22,7 @@ from . import (
     personal_audit,
     personal_coverage,
     personal_health,
+    personal_hevy,
     personal_maps,
     personal_phone,
     personal_route_details,
@@ -37,7 +38,7 @@ PHONE_RECEIVER = web.AppKey("phone_receiver", web.Application)
 SESSION_COOKIE = "gymdash_session"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 REMEMBER_SESSION_TTL_SECONDS = 30 * 24 * 3600
-DASHBOARD_TABS = ("overview", "weight", "training", "health", "nutrition", "settings")
+DASHBOARD_TABS = ("overview", "weight", "training", "hevy", "health", "nutrition", "settings")
 SETTINGS = {
     "DISPLAY_TIMEZONE", "WEBUI_PORT", "MAX_WEIGHT_KG",
     "BACKUP_KEEP", "BACKUP_HOUR", "BACKUP_MINUTE",
@@ -476,6 +477,17 @@ def build_app(
         LOG.warning("Dashboard password changed by %s.", _actor(request))
         return web.json_response({"ok": True})
 
+    async def api_hevy_overview(request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(personal_hevy.overview, db, _uid())
+        cfg = settings.current() if settings is not None else None
+        data["bridge"] = {
+            "state": supervisor.status()["state"] if supervisor else "not_configured",
+            "disabled": bool(cfg and cfg["HEVY_DISABLED"]),
+            "feed_configured": bool(cfg and cfg["HEVY_FEED_CHANNEL_ID"]),
+            "poll_minutes": cfg["HEVY_POLL_MINUTES"] if cfg else None,
+        }
+        return web.json_response(data)
+
     async def api_hevy_equipment(request: web.Request) -> web.Response:
         """The Hevy machine map for the dashboard editor.
 
@@ -666,7 +678,9 @@ def build_app(
         points = await asyncio.to_thread(personal_apple.get_route, db, uid, rid)
         if points is None:
             raise web.HTTPNotFound(text="Route unavailable.")
-        info = await asyncio.to_thread(personal_route_details.details, db, uid, rid)
+        info = await asyncio.to_thread(
+            personal_route_details.details, db, uid, rid, include_heart=request.query.get("check") != "1",
+        )
         payload = {"route": points, **(info or {}), "satellite_provider": personal_maps.provider(settings)}
         return web.Response(text=await asyncio.to_thread(json.dumps, payload), content_type="application/json")
 
@@ -677,7 +691,7 @@ def build_app(
     async def asset(request: web.Request) -> web.Response:
         name = request.match_info["name"]
         if name not in {
-            "style.css", "ui.js", "fitness.js", "app.js",
+            "style.css", "ui.js", "fitness.js", "app.js", "hevy.js", "hevy.css", "route-check.js",
             "apple-import.js", "phone.js", "routes.js", "track.js", "street-map.js",
             "routes.css", "route-stats.js", "mapbox-logo.svg", "health.js", "health.css", "audit.js",
         }:
@@ -740,6 +754,7 @@ def build_app(
         web.get("/api/settings/timezones", api_timezones),
         web.post("/api/worker", api_worker),
         web.post("/api/password", api_password),
+        web.get("/api/hevy/overview", api_hevy_overview),
         web.get("/api/hevy/equipment", api_hevy_equipment),
         web.post("/api/hevy/equipment/set", api_hevy_equipment_set),
     ])

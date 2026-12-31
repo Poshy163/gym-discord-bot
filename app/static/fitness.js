@@ -2,7 +2,8 @@ import {
     esc, date, dateTime, duration, fmt, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
 } from './ui.js';
 import {importApple} from './apple-import.js';
-import {showRoute, privateRoutes, setPrivateRoutes} from './routes.js';
+import {showRoute, prepareTrack} from './routes.js';
+import {setupChecks} from './route-check.js';
 
 const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 2});
 const amount = (value, unit) => value == null ? '—' : `${number(value)} ${unit}`;
@@ -235,9 +236,10 @@ function linkedWorkouts(panel, data) {
             ${routes ? `<option value="routes">With GPS routes (${routes})</option>` : ''}
             ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}</select>
             ${routes ? `<button data-routes aria-pressed="false">${icon('route')} GPS routes (${number(routes)})</button>` : ''}
+            ${routes ? '<button data-check-gps>Check GPS</button>' : ''}
         </div>
-        ${routes ? `<div class="route-privacy"><label><input type="checkbox" data-private-routes ${privateRoutes() ? 'checked' : ''}>Open routes offline</label>
-            <small>Online maps share your IP, site origin and the visible area with the map provider.</small></div>` : ''}
+        ${routes ? `<div class="route-privacy"><small>Opening a map shares the visible area and an IP address with the map provider. Check GPS runs locally.</small></div>
+        <div data-gps-results hidden></div>` : ''}
         <div data-results></div>
         <div class="row" data-nav><button type="button" data-newer>Newer</button>
             <select aria-label="Workout page"></select>
@@ -246,8 +248,7 @@ function linkedWorkouts(panel, data) {
             ${data.strava.linked ? button('sync', 'Sync Strava', '', '', 'link') : ''}</div>`;
     const find = selector => panel.querySelector(selector);
     const source = find('.workout-filter select'), search = find('input');
-    const offline = find('[data-private-routes]');
-    if (offline) offline.onchange = () => setPrivateRoutes(offline.checked);
+    if (routes) setupChecks(panel, all.filter(w => w.apple?.has_route), prepareTrack);
     const newer = find('[data-newer]'), older = find('[data-older]'), pages = find('[data-nav] select');
     const size = 12;
     let results, page;

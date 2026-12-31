@@ -44,6 +44,33 @@ The bridge makes outbound requests only. No public callback server is needed.
 To stop the bridge while keeping its settings, set `HEVY_DISABLED=1`.
 A blank environment variable falls back to the corresponding saved value.
 
+## Dashboard activity
+
+Open **Hevy** (`/hevy`) in the private journal. **Refresh** reads local
+records. **Key saved** confirms storage only. A failed poll can show
+**Key rejected**, **Key unreadable** or **Fetch failed** without exposing
+the key or provider response. Check **Bridge settings** for the feed
+channel and polling interval.
+
+- **Workout imports** shows when the bridge saved workouts. Regular polls
+  cache totals for up to 200 recent imports per account using data already
+  fetched. Where available, you see duration, exercises, sets, warm-ups,
+  reps, volume, distance and peak perceived exertion (RPE). Older entries
+  may lack totals until a sync revisits them. The cache omits notes,
+  media, body measurements and individual sets.
+- **Discord posts** shows recorded delivery attempts. One history post can
+  cover many imports, and imports can succeed without a feed. **Open post**
+  links to the recorded destination when available. At startup, the bridge
+  checks up to 100 recent messages in the configured channel if it can read
+  history. It recovers only its own clearly matched posts. Older, deleted
+  or ambiguous posts may have no receipt.
+
+Each list shows up to 50 recent records across linked accounts before
+filtering. You can see your own workouts. Other members' workout details
+appear only when the bridge recorded a successful post for that workout.
+A later unshared edit hides those details. Unlinking clears the account's
+import records, cached totals and receipts.
+
 ## Commands
 
 | Command | What it does |
