@@ -104,7 +104,8 @@ def summary(db: Database, uid: int, tz) -> dict:
             ORDER BY started_at DESC
         """, (uid,))]
         apple = [dict(row) for row in c.execute("""
-            SELECT activity, started_at, duration_s, distance_m, active_kcal
+            SELECT activity, started_at, ended_at, duration_s, distance_m, active_kcal,
+                   avg_heart_rate, source_name
             FROM apple_health_workout WHERE user_id=? ORDER BY started_at DESC
         """, (uid,))]
     return {

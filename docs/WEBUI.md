@@ -44,6 +44,7 @@ in your journal's display timezone. Expand **Add body composition** to
 include any known measurements. Leave unknown fields empty. Choose
 **Set goal** to track progress or clear the target to remove a goal.
 
+The Overview and Weight charts open with **All** history selected.
 Switch between bodyweight and composition measurements above the chart.
 Use **30D**, **90D**, **1Y** or **All** to change the range. In **Weight
 history**, select the metric count to inspect an individual weigh-in.
@@ -70,10 +71,11 @@ chart range. Keep the file private. For a complete restore, use the
 - **Log cardio** records an activity, minutes and effort. **New program**
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.
+- **[Import Apple Health](APPLE_HEALTH.md)** opens the workout picker for
+  a Health export ZIP or `export.xml`. Review new workouts and select
+  the ones to save. Reuse a fresh export whenever you want to catch up.
 - **Sync Strava** appears for linked profiles. It fetches up to 100
-  recent workouts from the last 90 days. Historical Apple Health
-  workouts are visible if the profile already has them. The former
-  Apple Health receiver is retired.
+  recent workouts from the last 90 days.
 
 ### Nutrition
 

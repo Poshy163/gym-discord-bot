@@ -60,6 +60,42 @@ def _points(data, metric):
     return next(row["points"] for row in data["metrics"] if row["key"] == metric)
 
 
+def test_apple_workout_import_is_authenticated_and_local_to_the_owner(db):
+    url = "/api/apple/import"
+    payload = {"workouts": [{
+        "activity": "Running", "started_at": "2024-07-01T07:25:00+09:30",
+        "ended_at": "2024-07-01T08:25:00+09:30", "duration_s": 2100,
+        "distance_m": 5250, "avg_heart_rate": 139, "user_id": OTHER,
+        "source_name": "Apple Watch", "weight_kg": 84, "route": "not saved",
+    }]}
+
+    async def run():
+        db.meta_set(personal.OWNER, str(OWNER))
+        async with _client(db, login=False) as client:
+            assert (await client.post(url, json=payload)).status == 401
+        async with _client(db) as client:
+            assert (await client.post(url, data=b"export.zip")).status == 415
+            assert (await client.post(url, json={"workouts": []})).status == 400
+            result = await client.post(url, json=payload)
+            assert await result.json() == {"accepted": 1, "duplicates": 0, "rejected": 0}
+            repeat = await client.post(url, json=payload)
+            assert (await repeat.json())["duplicates"] == 1
+            data = await _me(client)
+            assert not data["weights"] and not data["hevy"]["workouts"]
+            assert db.apple_health_count(OTHER) == 0
+            assert len(data["apple"]) == 1
+            row = data["apple"][0]
+            assert row["duration_s"] == 2100 and row["distance_m"] == 5250
+            assert row["avg_heart_rate"] == 139 and row["source_name"] == "Apple Watch"
+            assert "route" not in row and "weight_kg" not in row
+            for module in ("import", "worker", "file", "xml"):
+                asset = await client.get(f"/static/apple-{module}.js")
+                assert asset.status == 200
+                assert "javascript" in asset.content_type
+
+    asyncio.run(run())
+
+
 def test_fresh_journal_needs_no_discord_token_guild_or_worker(db):
     async def run():
         async with _client(db) as client:

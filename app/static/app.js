@@ -19,7 +19,7 @@ function setTheme(name) {
 setTheme(localStorage.getItem('journal-theme') || 'dark');
 $('#theme').onclick = () => setTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
 $('#refresh').onclick = () => load();
-let data, plotObserver, period = 90, selected = 'weight', page = 0;
+let data, plotObserver, period = 0, selected = 'weight', page = 0;
 const DAY = 86400000;
 const colors = ['var(--amber)','var(--purple)','var(--blue)','var(--accent)'];
 const mark = (name,color='var(--accent)') => `<span class="mark" style="--color:${color}">${icon(name)}</span>`;
@@ -172,6 +172,7 @@ function nutrients() {
 function activity() {
   const list = [
     ...data.hevy.workouts.map(w=>[w.started_at,w.title || 'Hevy workout','Hevy','dumbbell']),
+    ...data.apple.map(w=>[w.started_at,w.activity,'Apple Health','heart']),
     ...data.cardio.map(w=>[w.logged_at,w.activity,w.minutes+' min','heart']),
     ...data.lifts.filter(w=>!w.hevy).map(w=>[w.logged_at,w.equipment,w.weight_kg+' kg','dumbbell']),
     ...data.strava.workouts.map(w=>[w.started_at,w.title,'Strava','heart'])

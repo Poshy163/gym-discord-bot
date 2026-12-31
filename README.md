@@ -67,6 +67,7 @@ docker compose up -d
 | Connection | How it works |
 | --- | --- |
 | [Home Assistant](docs/HOME_ASSISTANT.md) | The web app polls only your selected scale and saves measurements locally. |
+| [Apple Health](docs/APPLE_HEALTH.md) | **Training → Import Apple Health** reads a ZIP or XML export on your device. Only selected workout summaries go to your local journal. |
 | [Hevy](docs/HEVY.md) | The optional Discord worker keeps `/hevy` commands and the workout feed. Other linked Hevy users can still sync their own workouts. |
 | [Strava](docs/STRAVA.md) | **Training → Sync Strava** refreshes the selected profile's existing link on demand. New authorizations are unavailable. |
 

@@ -1,6 +1,7 @@
 import {
     esc, date, dateTime, localInput, dialog, mutate, confirmDelete, icon, request, reload, toast,
 } from './ui.js';
+import {importApple} from './apple-import.js';
 
 const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 2});
 const amount = (value, unit) => value == null ? '—' : `${number(value)} ${unit}`;
@@ -192,15 +193,20 @@ function linkedWorkouts(view, data) {
             'Sync Strava to see your last 90 days of workouts.');
     }
     if (apple?.length) {
-        table(section('Apple Health'), ['When', 'Activity', 'Duration', 'Distance', 'Active energy'],
-            apple, row => [when(row), esc(row.activity), ...metrics(row), amount(row.active_kcal, 'kcal')]);
+        const target = section('Apple Health', null, button('apple', 'Import again'));
+        target.closest('section').id = 'apple-workouts';
+        table(target,
+            ['When', 'Activity', 'Duration', 'Distance', 'Active energy', 'Avg heart rate'],
+            apple, row => [when(row), esc(row.activity) + (row.source_name ? `<small>${esc(row.source_name)}</small>` : ''), ...metrics(row),
+                amount(row.active_kcal, 'kcal'), amount(row.avg_heart_rate, 'bpm')]);
     }
 }
 
 function training(view, data) {
     const {lifts, bests, goals, cardio, programs, stats} = data;
     view.innerHTML = `<div class="row"><h1>Training</h1>
-        <div class="actions">${button('cardio', 'Log cardio', 'heart')}
+        <div class="actions">${button('apple', 'Import Apple Health', 'upload')}
+        ${button('cardio', 'Log cardio', 'heart')}
         ${button('lift', 'Log lift', 'plus', '', 'primary')}</div></div>
         <div class="grid">
             <section class="panel stack">
@@ -414,6 +420,7 @@ export function renderFitness(view, tab, data) {
         if (!btn) return;
         const {do: action, index: i} = btn.dataset;
         if (action === 'sync') return syncStrava(btn);
+        if (action === 'apple') return importApple(data.apple);
         const [kind, op] = action.split('-');
         const list = {
             cardio: data.cardio, goal: data.goals, program: data.programs, food: data.foods, recipe: data.recipes,

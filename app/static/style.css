@@ -138,6 +138,13 @@ dialog::backdrop{background:#03090db5;backdrop-filter:blur(4px)}
 dialog form{padding:var(--pad);display:grid;gap:16px}
 dialog .grid{gap:14px}
 dialog .actions:last-child{justify-content:end}
+.apple-preview{overflow-wrap:anywhere;min-width:0}
+.apple-preview [data-list]{max-height:clamp(128px,90dvh - 460px,340px);overflow-y:auto;margin:6px 0}
+.apple-preview [data-pages]{margin-top:10px}
+.apple-preview input[type=checkbox]{flex:none}
+.apple-preview small,#apple-workouts small{display:block}
+#apple-workouts{scroll-margin-top:24px}
+input[type=file]::file-selector-button{border:none;border-radius:5px;background:var(--wash);color:var(--accent);padding:6px 9px;cursor:pointer;margin-right:10px}
 #toast{position:fixed;z-index:10;bottom:24px;right:25px;max-width:calc(100% - 50px);padding:13px 18px;background:var(--text);color:var(--bg);border-radius:10px;font-size:.92rem;box-shadow:0 4px 30px #0004}
 #toast:empty,[hidden]{display:none!important}
 @media(max-width:1180px){

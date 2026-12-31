@@ -15,7 +15,7 @@ from urllib.parse import quote
 from aiohttp import web
 from yarl import URL
 
-from . import personal, personal_strava, targets
+from . import personal, personal_apple, personal_strava, targets
 from .personal_scale import PersonalScale
 
 LOG = logging.getLogger("gymbot.webui")
@@ -566,9 +566,20 @@ def build_app(
         count = await personal_strava.sync(db, settings, _uid())
         return web.json_response({"count": count})
 
+    async def apple_import(request: web.Request) -> web.Response:
+        # The archive stays in the browser. Accept only batches of summaries
+        # from the signed-in dashboard, always bound to this journal's owner.
+        uid = _uid()
+        body = await _json_body(request)
+        result = await asyncio.to_thread(personal_apple.import_workouts, db, uid, body)
+        return web.json_response(result)
+
     async def asset(request: web.Request) -> web.Response:
         name = request.match_info["name"]
-        if name not in {"style.css", "ui.js", "fitness.js", "app.js"}:
+        if name not in {
+            "style.css", "ui.js", "fitness.js", "app.js",
+            "apple-import.js", "apple-worker.js", "apple-file.js", "apple-xml.js",
+        }:
             raise web.HTTPNotFound()
         return web.FileResponse(STATIC / name)
 
@@ -605,6 +616,7 @@ def build_app(
         web.get("/api/me", me), web.post("/api/profile", profile),
         web.post("/api/log", log), web.post("/api/scale", scale_action),
         web.post("/api/strava/sync", strava_sync),
+        web.post("/api/apple/import", apple_import),
         web.get("/api/settings", api_settings), web.post("/api/settings", api_settings_set),
         web.post("/api/settings/apply", api_settings_apply),
         web.get("/api/settings/timezones", api_timezones),
