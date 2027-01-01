@@ -83,6 +83,15 @@ test('only complete versioned sessions offer local corrections and identify the 
     const manual = hevyWorkoutMarkup({...editable, volume_source:'manual'});
     assert.match(manual, /Volume corrected in this dashboard.*value="825.3".*data-reset>Reset/s);
     assert.match(hevyWorkoutMarkup({...editable, volume_source:'note'}), /Hevy workout note/);
+    const estimate = hevyWorkoutMarkup({...editable, volume_source:'scale', weight_kg:'PRIVATE'});
+    assert.match(estimate, /Estimated volume<\/dt><dd>825.3 kg/);
+    assert.match(estimate, /latest Home Assistant weigh-in before this workout/);
+    assert.doesNotMatch(estimate, /PRIVATE|External load|Hevy workout note|corrected in/);
+    assert.doesNotMatch(manual, /Estimated volume|Home Assistant/);
+    const comparison = hevyWorkoutMarkup({...editable, volume_source:'manual', scale_estimate_kg:1048.7});
+    assert.match(comparison, /Volume<\/dt><dd>825.3 kg.*scale estimate is 1,048.7 kg.*value="825.3"/s);
+    assert.doesNotMatch(hevyWorkoutMarkup({...editable, volume_source:'note', scale_estimate_kg:1048.7}),
+        /scale estimate|1,048.7/);
     for (const candidate of [workout, {...editable, volume_version:''}, {...editable, source:'linked'},
         {...editable, source:'legacy'}, {...editable, source:'missing'}]) {
         assert.doesNotMatch(hevyWorkoutMarkup(candidate), /<form|<input/);

@@ -2,6 +2,7 @@ import {date, duration, esc, fmt, icon, request} from './ui.js';
 
 const present = Number.isFinite;
 const number = value => value.toLocaleString('en-AU', {maximumFractionDigits:3});
+const volumeLabel = kg => kg.toLocaleString('en-AU', {maximumFractionDigits:1}) + ' kg';
 const time = stamp => fmt(stamp, {hour:'numeric', minute:'2-digit', second:'2-digit'});
 const note = text => text ? `<p class="hw-note">${esc(text)}</p>` : '';
 const types = new Map([['warmup', 'Warm-up'], ['dropset', 'Drop set'], ['failure', 'Failure']]);
@@ -16,21 +17,27 @@ function sessionTotals({exercises, volume_kg, volume_source}) {
     }
     // The server applies Hevy's load rules. Older saved lifts alone cannot
     // distinguish a resistance weight from an assistance setting.
-    const volume = present(volume_kg) ? volume_kg.toLocaleString('en-AU', {maximumFractionDigits:1}) + ' kg' : '—';
+    const volume = present(volume_kg) ? volumeLabel(volume_kg) : '—';
+    const label = volume_source === 'partial' ? 'External load' :
+        volume_source === 'scale' ? 'Estimated volume' : 'Volume';
     const stat = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`;
     return `<dl class="hw-stats">
         ${stat('Exercises', number(exercises.length))}${stat('Sets', number(sets))}
         ${stat('Reps', reps == null ? '—' : number(reps))}
-        ${stat(volume_source === 'partial' ? 'External load' : 'Volume', volume)}
+        ${stat(label, volume)}
     </dl>`;
 }
 
-function volumeControls({source, volume_source, volume_kg, volume_version}) {
+function volumeControls({source, volume_source, volume_kg, volume_version, scale_estimate_kg}) {
     const manual = volume_source === 'manual';
     let explanation = '';
     if (volume_source === 'partial') explanation = 'External load omits the bodyweight portion of this workout.';
+    if (volume_source === 'scale') explanation = 'Volume is estimated using your latest Home Assistant weigh-in before this workout.';
     if (volume_source === 'note') explanation = 'Volume comes from your Hevy workout note.';
     if (manual) explanation = 'Volume corrected in this dashboard.';
+    if (manual && present(scale_estimate_kg)) {
+        explanation += ` The pre-workout scale estimate is ${volumeLabel(scale_estimate_kg)}.`;
+    }
     const info = explanation ? `<small>${explanation}</small>` : '';
     if (source !== 'hevy' || typeof volume_version !== 'string' || !volume_version) return info;
     return `${info}<details class="hw-volume">

@@ -33,6 +33,18 @@ function metrics({bridge, accounts, posts, tracking}) {
   </div>`;
 }
 
+function scaleSetting({scale_volume_available}) {
+  if (scale_volume_available !== true) return '';
+  return `<section class="panel hevy-scale">
+    <label><input type="checkbox" data-hevy-scale aria-describedby="hevy-scale-help">
+      <strong>Use my scale for Hevy volume</strong></label>
+    <small id="hevy-scale-help">Use the latest Home Assistant weigh-in before each workout to estimate
+      bodyweight exercise volume for your profile and future Discord posts.
+      Only the volume total reflects your weigh-in on Discord. Someone could infer your weight from the sets.</small>
+    <small role="status" data-scale-status></small>
+  </section>`;
+}
+
 function accountsPanel(accounts) {
   return `<section class="panel hevy-accounts"><h2>Linked accounts</h2>
     ${accounts.length ? `<small>Refresh reads saved data without testing API keys or starting a sync.</small>
@@ -72,7 +84,8 @@ function workoutStats(stats) {
     (Number.isFinite(warmup_set_count) ? ` (${count(warmup_set_count, 'warm-up')})` : ''));
   if (Number.isFinite(total_reps)) values.push(count(total_reps, 'rep'));
   if (Number.isFinite(volume_kg)) {
-    const label = stats.volume_source === 'partial' ? 'external load' : 'volume';
+    const label = stats.volume_source === 'partial' ? 'external load' :
+      stats.volume_source === 'scale' ? 'estimated volume (scale)' : 'volume';
     values.push(`${volume_kg.toLocaleString('en-AU', {maximumFractionDigits:1})} kg ${label}`);
   }
   if (Number.isFinite(distance_m)) values.push(distance_m >= 1000 ?
@@ -117,19 +130,49 @@ export async function renderHevy(view) {
   const status = view.querySelector('[data-hevy-status]');
   const content = view.querySelector('[data-hevy-content]');
   let selected = '';
+  let scale, enabled;
+  async function saveScale() {
+    if (button.disabled || scale.disabled) return;
+    button.disabled = scale.disabled = true;
+    const feedback = content.querySelector('[data-scale-status]');
+    feedback.textContent = 'Saving…';
+    try {
+      const result = await request('/api/hevy/scale-volume', {enabled:scale.checked});
+      if (typeof result?.enabled !== 'boolean') throw new Error();
+      enabled = scale.checked = result.enabled;
+    } catch {
+      scale.checked = enabled;
+      button.disabled = scale.disabled = false;
+      feedback.textContent = 'Couldn’t confirm this change. Refresh to check the saved setting.';
+      scale.focus({preventScroll:true});
+      return;
+    }
+    const refreshed = await update();
+    if (!scale) return; // The owner may have unlinked Hevy during the refresh.
+    const message = enabled ? 'Scale estimates are on.' : 'Scale estimates are off.';
+    content.querySelector('[data-scale-status]').textContent = refreshed ? message :
+      message + ' Refresh to see updated totals.';
+    scale.focus({preventScroll:true});
+  }
   async function update() {
     button.disabled = true;
+    if (scale) scale.disabled = true;
     status.textContent = 'Loading Hevy…';
     try {
       const data = await request('/api/hevy/overview');
       if (!data.accounts.some(a => a.user_id === selected)) selected = '';
-      content.innerHTML = `${metrics(data)}${accountsPanel(data.accounts)}
+      content.innerHTML = `${metrics(data)}${scaleSetting(data)}${accountsPanel(data.accounts)}
         <div class="row hevy-filter"><div><h2>Recent activity</h2>
           <small>Up to 50 recent records per list across all accounts. Older Discord posts may be missing.</small></div>
           <label>Filter by account<select><option value="">All accounts</option>
             ${data.accounts.map(a => `<option value="${esc(a.user_id)}">${esc(a.name)} ${esc(handle(a))}</option>`).join('')}
           </select></label></div>
         <div class="grid hevy-activity"></div>`;
+      scale = content.querySelector('[data-hevy-scale]');
+      if (scale) {
+        enabled = scale.checked = data.scale_volume === true;
+        scale.onchange = saveScale;
+      }
       const filter = content.querySelector('select');
       const lists = content.querySelector('.hevy-activity');
       filter.value = selected;
@@ -139,11 +182,14 @@ export async function renderHevy(view) {
       };
       filter.onchange();
       status.textContent = 'Updated at ' + fmt(Date.now(), {hour:'numeric', minute:'2-digit', second:'2-digit'});
+      return true;
     } catch {
       status.textContent = content.innerHTML ? 'Refresh failed. Showing the previous snapshot.' :
         'Couldn’t load Hevy. Use Refresh to try again.';
+      return false;
     } finally {
       button.disabled = false;
+      if (scale) scale.disabled = false;
     }
   }
   button.onclick = update;

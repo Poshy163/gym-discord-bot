@@ -103,6 +103,10 @@ def _project(workout, summary, templates):
         "duration_s": duration, "description": _text(summary.get("description"), 8192),
         "exercises": out,
     }
+    if not workout.get("start_time"):
+        # A creation timestamp can place an undated workout in history but
+        # cannot determine which weigh-ins preceded it.
+        payload["missing_start"] = True
     return payload, duration, count
 
 

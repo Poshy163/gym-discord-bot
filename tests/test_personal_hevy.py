@@ -32,7 +32,10 @@ def test_empty_and_upgrading_an_existing_installation(tmp_path):
     path = tmp_path / "journal.sqlite"
     db = Database(path)
     try:
-        assert overview(db, -1) == {"accounts": [], "imports": [], "posts": [], "tracking": True}
+        assert overview(db, -1) == {
+            "accounts": [], "imports": [], "posts": [], "tracking": True,
+            "scale_volume": False, "scale_volume_available": False,
+        }
         db.hevy_link(OWNER, GUILD, "test")
         db.hevy_mark_workout(OWNER, "old")
         with db._conn() as conn:
@@ -230,6 +233,41 @@ def test_caps_history_without_truncating_account_totals(db):
         assert len(result[key]) == 50
         assert result[key][0]["title"] == "Session 54"
         assert result[key][-1]["title"] == "Session 5"
+
+
+def test_scale_preference_only_accepts_the_authenticated_owners_hevy_link(db):
+    db.meta_set("personal_owner_v1", str(OWNER))
+    db.hevy_link(OTHER, GUILD, "other")
+    path = "/api/hevy/scale-volume"
+
+    async def run():
+        app = webui.build_app(db=db, password="local-test")
+        async with TestClient(TestServer(app)) as client:
+            async def state():
+                result = await (await client.get("/api/hevy/overview")).json()
+                return result["scale_volume_available"], result["scale_volume"]
+
+            assert (await client.post(path, json={"enabled": True})).status == 401
+            await client.post("/login", data={"password": "local-test"}, allow_redirects=False)
+            assert await state() == (False, False)
+            assert (await client.post(path, json={"enabled": True})).status == 400
+            db.hevy_link(OWNER, GUILD, "mine")
+            assert await state() == (True, False)
+            for bad in ({}, {"enabled": 1}, {"enabled": "false"}, {"enabled": True, "user_id": OTHER}):
+                assert (await client.post(path, json=bad)).status == 400
+            for enabled in (True, False, True):
+                response = await client.post(path, json={"enabled": enabled})
+                assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+                assert await response.json() == {"enabled": enabled}
+                assert await state() == (True, enabled)
+            db.hevy_unlink(OWNER)
+            assert await state() == (False, False)
+            db.hevy_link(OWNER, GUILD, "replacement")
+            assert await state() == (True, False)
+        async with TestClient(TestServer(app[webui.PHONE_RECEIVER])) as phone:
+            assert (await phone.post(path, json={"enabled": True})).status == 404
+
+    asyncio.run(run())
 
 
 def test_dashboard_requires_session_and_owner_and_ignores_user_override(db):

@@ -5,7 +5,7 @@ import json
 from hashlib import sha256
 from itertools import groupby
 
-from . import hevy_client, hevy_details, hevy_stats
+from . import hevy_client, hevy_details, hevy_stats, hevy_volume
 from .db import Database, _parse_iso
 
 RECENT = 50
@@ -87,11 +87,16 @@ def _saved_lifts(conn, uid, row):
             "exercises": exercises}
 
 
-def _volume(data):
+def _volume(conn, uid, data, started_at, *, compare=False):
+    summary = hevy_client.summarize_workout(data)
+    if not data.get("missing_start"):
+        summary = hevy_volume.with_scale(conn, uid, data, summary, start_time=started_at)
     confirmed = data.get("confirmed_volume_kg")
     if confirmed is not None:
-        return {"volume_kg": confirmed, "volume_source": "manual"}
-    summary = hevy_client.summarize_workout(data)
+        result = {"volume_kg": confirmed, "volume_source": "manual"}
+        if compare and summary["volume_source"] == "scale":
+            result["scale_estimate_kg"] = summary["volume_kg"]
+        return result
     return {k: summary[k] for k in ("volume_kg", "volume_source")}
 
 
@@ -125,9 +130,10 @@ def _workout(conn, uid, key, *, change=None):
             conn.execute("""
                 UPDATE hevy_workout_details SET payload=? WHERE user_id=? AND workout_id=?
             """, (json.dumps(data, allow_nan=False, separators=(",", ":")), uid, wid))
-        data = {**data, **_volume(data), "source": "hevy",
+        data = {**data, **_volume(conn, uid, data, row["started_at"], compare=True), "source": "hevy",
                 "volume_version": _version(key, stamp, data)}
         data.pop("confirmed_volume_kg", None)
+        data.pop("missing_start", None)
     return {**data, "title": row["title"], "started_at": row["started_at"],
             "duration_s": row["duration_s"]}
 
@@ -218,7 +224,7 @@ def _imports(conn, uid: int, tracking: bool) -> list[dict]:
         if visible and row["user_id"] == uid and owner and owner[0] == str(uid):
             detail = hevy_details.read(conn, uid, row["workout_id"])
             if detail is not None:
-                stats = {**(stats or {}), **_volume(detail)}
+                stats = {**(stats or {}), **_volume(conn, uid, detail, row["started_at"])}
         imports.append({
             "user_id": str(row["user_id"]), "imported_at": _stamp(row["imported_at"]),
             "title": _label(row["title"]) if visible else "Imported workout",
@@ -265,7 +271,9 @@ def overview(db: Database, uid: int) -> dict:
         tracking = "hevy_feed_post" in tables
         issues = (dict(conn.execute("SELECT user_id, code FROM hevy_sync_issue"))
                   if "hevy_sync_issue" in tables else {})
+        setting = hevy_volume.preference(conn, uid)
         return {
+            "scale_volume_available": setting is not None, "scale_volume": bool(setting),
             "accounts": _accounts(conn, uid, issues), "imports": _imports(conn, uid, tracking),
             "posts": _posts(conn, uid) if tracking else [], "tracking": tracking,
         }

@@ -163,7 +163,7 @@ def _store(db: Database, uid: int, entries: list[dict], limit: float) -> tuple[i
             try:
                 if not db.bodyweight_within(uid, when, _SESSION_SECONDS):
                     db.set_bodyweight(
-                        0, uid, kg, recorded_at=when,
+                        0, uid, kg, recorded_at=when, home_assistant=True,
                         update_protein_target=last_at is None or when >= last_at,
                     )
                     new += 1

@@ -85,7 +85,7 @@ from .features import INTEGRATION_COMMANDS
 from . import food_lookup
 from . import gemini_client
 from . import ha_client
-from . import hevy_client, hevy_details, hevy_feed, hevy_stats
+from . import hevy_client, hevy_details, hevy_feed, hevy_stats, hevy_volume
 from .member_names import MemberNames
 from . import nutrition
 from . import protein as protein_mod
@@ -15146,10 +15146,11 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
         feed = (f" A summary was posted to <#{HEVY_FEED_CHANNEL_ID}>."
                 if result.get("posted") else " The summary could not be posted to Discord.")
     prs = f", {result['prs']} new PR{'s' if result['prs'] != 1 else ''}" if result["prs"] else ""
+    label = "known volume" if result.get("partial") else "estimated volume" if result.get("estimated") else "volume"
     await interaction.followup.send(
         f"✅ Imported **{result['new']}** workout"
         f"{'s' if result['new'] != 1 else ''} — {result['lifts']} lifts, "
-        f"{result['volume_kg']:,} kg {'known volume' if result.get('partial') else 'volume'}"
+        f"{result['volume_kg']:,} kg {label}"
         f"{prs}.{feed}{changes}",
     )
 
@@ -15590,7 +15591,7 @@ def _hevy_workout_embed(
     ]
     volume_source = summary.get("volume_source")
     if summary.get("has_lifts", True) or volume_source == "note":
-        label = "external load only" if volume_source == "partial" else "volume"
+        label = {"partial": "external load only", "scale": "estimated volume"}.get(volume_source, "volume")
         desc.append(f"**{summary['volume_kg']:,} kg** {label}")
     distance = _hevy_distance_str(summary.get("distance_m"))
     if distance:
@@ -15683,7 +15684,7 @@ def _hevy_workout_embed(
         dropped += 1
 
     # A workout-level total cannot tell us how to apportion missing loads.
-    split = ([] if volume_source in ("partial", "note")
+    split = ([] if volume_source in ("partial", "note", "scale")
              else hevy_client.muscle_split(summary, templates or {}))
     if len(split) > 1:
         total = sum(kg for _, kg in split) or 1
@@ -15737,10 +15738,12 @@ def _hevy_workout_embed(
 def _hevy_backfill_embed(member_name: str, stats: dict) -> discord.Embed:
     """One-shot summary embed for a backfill/manual sync (instead of spamming a
     separate embed per historical workout)."""
+    label = ("known volume (partial)" if stats.get("partial") else
+             "estimated volume" if stats.get("estimated") else "total volume")
     desc = [
         f"**{stats['workouts']}** workouts",
         f"**{stats['lifts']}** lifts",
-        f"**{stats['volume_kg']:,} kg** {'known volume (partial)' if stats.get('partial') else 'total volume'}",
+        f"**{stats['volume_kg']:,} kg** {label}",
     ]
     embed = discord.Embed(
         title="📥 Hevy history synced",
@@ -16409,15 +16412,29 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             result["error"] = "storage"
             continue
         if r is not None:
-            imported.append(r)
+            imported.append({**r, "workout": workout})
 
     result["new"] = len(imported)
     result["lifts"] = sum(len(r["lifts"]) for r in imported)
-    result["volume_kg"] = round(sum(r["summary"]["volume_kg"] for r in imported), 1)
-    result["partial"] = any(r["summary"].get("volume_source") == "partial" for r in imported)
     result["prs"] = sum(len(r["prs"]) for r in imported)
 
-    if feed_channel is not None and imported and feed_id == HEVY_FEED_CHANNEL_ID:
+    def for_post(item):
+        # Only the outgoing card gets the estimated total. Keep the stored
+        # Hevy summary independent of the scale and the local preference.
+        summary = hevy_volume.for_feed(db, row, item["workout"], item["summary"], templates)
+        result["volume_kg"] = round(result["volume_kg"] + summary["volume_kg"], 1)
+        if summary.get("volume_source") == "partial":
+            result["partial"] = True
+        if summary.get("volume_source") == "scale":
+            result["estimated"] = True
+        return summary
+
+    posting = feed_channel is not None and imported and feed_id == HEVY_FEED_CHANNEL_ID
+    if backfill or not posting:
+        for r in imported:
+            for_post(r)
+
+    if posting:
         if backfill:
             # One summary instead of up to 50 individual embeds.
             starts = [r["summary"].get("start_time") for r in imported]
@@ -16425,7 +16442,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             stats = {
                 "workouts": result["new"], "lifts": result["lifts"],
                 "volume_kg": result["volume_kg"], "pr_count": result["prs"],
-                "partial": result["partial"],
+                "partial": result.get("partial"), "estimated": result.get("estimated"),
                 "first": min(starts) if starts else None,
                 "last": max(starts) if starts else None,
             }
@@ -16460,7 +16477,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
                 await hevy_feed.deliver(
                     db, feed_channel, user_id, "workout",
                     _hevy_workout_embed(
-                        username, r["summary"], r["prs"], templates, profile_url, routines, number,
+                        username, for_post(r), r["prs"], templates, profile_url, routines, number,
                     ), workout_id=r["summary"].get("id"),
                 )
                 # A non-owner summary becomes eligible only after a recorded post.
@@ -16641,6 +16658,8 @@ async def hevy_recent_cmd(
     if not db.hevy_link_current(target.id, row["linked_at"]):
         await interaction.followup.send("Your Hevy link changed. Check `/hevy status`.")
         return
+    if interaction.channel_id == HEVY_FEED_CHANNEL_ID or interaction.guild_id is None:
+        summary = hevy_volume.for_feed(db, row, workouts[0], summary, templates)
     embed = _hevy_workout_embed(
         _display_name(target), summary, None, templates, row["hevy_profile_url"], routines, number,
     )

@@ -9,8 +9,9 @@ workout summaries to Discord. The bridge only registers `/hevy`.
 Manual weigh-ins, Home Assistant readings, body composition, goals, meals and
 manually entered lifts stay in the local app. The bridge never reads or writes
 Hevy body measurements, including during a forced sync. Old measurement
-settings have no effect. The worker ignores chat messages, reactions, voice
-and presence events.
+settings have no effect. The owner can enable scale-based workout totals
+below. A reader who knows the sets can sometimes infer bodyweight from the
+total. The worker ignores chat messages, reactions, voice and presence events.
 
 The feed can include **anything written in the Hevy workout**, including
 titles, notes, exercises, loads, reps, duration, distance, routine details and
@@ -100,8 +101,20 @@ Hevy's workout API supplies sets but omits the displayed total and the
 bodyweight used. The journal adds the external loads across all sets,
 including warm-ups, and rounds the result to one decimal place. When a
 [bodyweight contribution](https://help.hevyapp.com/hc/en-us/articles/44098622782487-Bodyweight-Exercises-in-Hevy-Bodyweight-vs-Assisted-vs-Weighted)
-is missing, **External load** shows the subtotal. Neither the dashboard nor
-the Discord feed looks up a weigh-in to fill the gap.
+is missing, **External load** shows the subtotal.
+
+On **Hevy**, turn on **Use my scale for Hevy volume** to fill that gap for
+your own linked account. The journal uses the latest confirmed Home Assistant
+weigh-in strictly before each Hevy workout began. It skips manual entries,
+phone readings and measurements at or after the start. Older records without
+reliable scale history stay unclassified. There is no maximum age cutoff.
+
+Training, the Hevy overview and future Discord posts label this total as
+estimated. It can differ from Hevy if the weight recorded there differs.
+Only the total reflects the scale in Discord. The bridge omits the scale
+reading, measurement time and muscle breakdown. The dashboard recalculates
+when you correct a weigh-in. Existing Discord posts stay unchanged.
+The switch defaults to off and must be enabled again after relinking Hevy.
 
 - For an exact total on a new Discord card, put the total on its own line in
   the Hevy **workout description** before the first sync, for example

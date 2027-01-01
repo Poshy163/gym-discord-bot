@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import discord
 import pytest
 
-from app import hevy_client, hevy_feed
+from app import hevy_client, hevy_feed, hevy_volume, personal_hevy
 from app.db import Database, _parse_iso
 
 USER, GUILD, CHANNEL, BOT = 17, 22, 33, 44
@@ -185,6 +185,104 @@ def test_sync_sends_once_and_stats_require_a_sent_individual_post(db, worker, ch
     assert [r[0] for r in rows] == ([12] if kind == "workout" and not failed else [])
 
 
+def scale_session(db, worker):
+    db.meta_set("personal_owner_v1", str(USER))
+    db.set_bodyweight(0, USER, 80.3, recorded_at=START - timedelta(days=1), home_assistant=True)
+    db.set_bodyweight(0, USER, 81.8, recorded_at=START - timedelta(minutes=9))
+    db.set_bodyweight(0, USER, 79.2, recorded_at=START + timedelta(minutes=15), home_assistant=True)
+    db.set_bodyweight(0, 18, 91.1, recorded_at=START - timedelta(seconds=1), home_assistant=True)
+    workout = dict(WORKOUT, exercises=[
+        {"title": "Pull Up (Assisted)", "exercise_template_id": "A",
+         "sets": [{"weight_kg": 30, "reps": 6}] * 2},
+        {"title": "Press", "exercise_template_id": "P", "sets": [{"weight_kg": 40, "reps": 5}]},
+    ])
+    worker._hevy_templates.return_value = {
+        "A": {"type": "bodyweight_assisted", "primary_muscle_group": "lats"},
+        "P": {"type": "weight_reps", "primary_muscle_group": "chest"},
+    }
+    hevy_client.fetch_workouts.return_value = [workout]
+    hevy_client.fetch_recent_workouts.return_value = [workout]
+    return workout
+
+
+@pytest.mark.parametrize("backfill", [True, False])
+def test_scale_is_used_only_for_the_total_on_new_cards_and_personal_pages(db, worker, channel, backfill):
+    scale_session(db, worker)
+    hevy_volume.configure(db, USER, True)
+    if not backfill:
+        db.hevy_mark_synced(USER)
+        db.hevy_mark_backfilled(USER)
+    channel.send.return_value = SimpleNamespace(id=203, created_at=SENT)
+    result = asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))
+    assert result["volume_kg"] == 803.6 and result["estimated"]
+    card = channel.send.await_args.kwargs["embed"]
+    assert "**803.6 kg** estimated volume" in card.description
+    for private in ("80.3", "81.8", "79.2", "91.1", "603.6", "Muscle split", "Home Assistant"):
+        assert private not in str(card.to_dict())
+    with db._read_snapshot() as conn:
+        key = personal_hevy.history(conn, USER)[0]["detail_key"]
+        stats = conn.execute("SELECT volume_kg, volume_partial FROM hevy_workout_stats").fetchone()
+        assert tuple(stats) == (200, 1)
+        payload = conn.execute("SELECT payload FROM hevy_workout_details").fetchone()[0]
+        assert "80.3" not in payload and "803.6" not in payload
+
+    def check(kg, source):
+        overview = personal_hevy.overview(db, USER)
+        full = personal_hevy.workout(db, USER, key)
+        for info in [overview["imports"][0]["stats"], full]:
+            assert info["volume_kg"] == kg and info["volume_source"] == source
+        return full
+
+    detail = check(803.6, "scale")
+    confirmed = personal_hevy.set_volume(db, USER, key, detail["volume_version"], 799)
+    assert check(799, "manual")["scale_estimate_kg"] == 803.6
+    hevy_volume.configure(db, USER, False)
+    assert "scale_estimate_kg" not in check(799, "manual")
+    personal_hevy.set_volume(db, USER, key, confirmed["volume_version"], None)
+    check(200, "partial")
+    hevy_volume.configure(db, USER, True)
+    db.set_bodyweight(0, USER, 83, recorded_at=START - timedelta(hours=2), home_assistant=True)
+    check(836, "scale")
+    assert asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))["new"] == 0
+    channel.send.assert_awaited_once()
+
+
+def test_scale_permission_cannot_carry_over_or_override_a_note(db, worker, monkeypatch):
+    workout = scale_session(db, worker)
+    row = db.hevy_get(USER)
+    link(db, 18)
+    other = db.hevy_get(18)
+    with pytest.raises(ValueError):
+        hevy_volume.configure(db, 18, True)
+    forbidden = Mock(side_effect=AssertionError("unexpected scale lookup"))
+    monkeypatch.setattr("app.db.hevy_scale_weight", forbidden)
+
+    def show(account, session):
+        base = hevy_client.summarize_workout(session)
+        return hevy_volume.for_feed(db, account, session, base, None)["volume_source"]
+
+    assert show(row, workout) == "partial"
+    hevy_volume.configure(db, USER, True)
+    assert show(other, workout) == "partial"
+    assert show(row, dict(workout, description="Hevy volume: 900 kg")) == "note"
+    assert show(row, dict(workout, start_time=None, created_at=START.isoformat())) == "partial"
+    db.hevy_link(USER, GUILD, "new-key")
+    assert show(db.hevy_get(USER), workout) == "partial"
+    hevy_volume.configure(db, USER, True)
+    assert show(row, workout) == "partial"
+    forbidden.assert_not_called()
+
+
+def test_scale_setting_is_rechecked_after_waiting_for_discord_details(db, worker, channel):
+    scale_session(db, worker)
+    db.hevy_mark_synced(USER)
+    db.hevy_mark_backfilled(USER)
+    hevy_volume.configure(db, USER, True)
+    worker._hevy_workout_total.side_effect = lambda *_: hevy_volume.configure(db, USER, False)
+    asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))
+    assert "**200 kg** external load only" in channel.send.await_args.kwargs["embed"].description
+
+
 @pytest.mark.parametrize("code", ["auth", "unreadable", "fetch"])
 def test_sync_errors_save_only_issue_code_then_clear_on_success(db, worker, channel, code):
     target = hevy_client.decrypt_key if code == "unreadable" else hevy_client.fetch_recent_workouts
@@ -294,6 +392,19 @@ def test_failed_lift_insert_rolls_back_claim_and_retries_without_duplicates(db, 
     assert asyncio.run(worker._hevy_sync_account(db.hevy_get(USER)))["new"] == 0
     assert db.hevy_lift_provenance(USER, "one")[2] == db.hevy_get_import(USER, "one")["lifts_linked"] == 2
     channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("in_feed", [True, False])
+def test_self_recent_scale_estimates_only_in_the_configured_feed_or_dm(db, worker, channel, in_feed):
+    scale_session(db, worker)
+    hevy_volume.configure(db, USER, True)
+    ctx = interaction(channel)
+    if not in_feed:
+        ctx.channel_id += 1
+    asyncio.run(worker.hevy_recent_cmd.callback(ctx))
+    text = ctx.followup.send.await_args.kwargs["embed"].description
+    assert ("**803.6 kg** estimated volume" if in_feed else "**200 kg** external load only") in text
+    assert "80.3" not in text
 
 
 def test_member_recent_uses_only_original_card_in_its_own_feed(db, worker, channel):

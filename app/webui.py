@@ -17,6 +17,7 @@ from aiohttp import web
 from yarl import URL
 
 from . import (
+    hevy_volume,
     personal,
     personal_apple,
     personal_audit,
@@ -489,6 +490,16 @@ def build_app(
         }
         return web.json_response(data)
 
+    async def api_hevy_scale_volume(request: web.Request) -> web.Response:
+        body = await _json_body(request)
+        if set(body) != {"enabled"}:
+            raise web.HTTPBadRequest(text="Supply only the scale volume preference.")
+        try:
+            await asyncio.to_thread(hevy_volume.configure, db, _uid(), body["enabled"])
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        return web.json_response({"enabled": body["enabled"]})
+
     async def api_hevy_workout(request: web.Request) -> web.Response:
         data = await asyncio.to_thread(personal_hevy.workout, db, _uid(), request.match_info["key"])
         if data is None:
@@ -789,6 +800,7 @@ def build_app(
         web.post("/api/worker", api_worker),
         web.post("/api/password", api_password),
         web.get("/api/hevy/overview", api_hevy_overview),
+        web.post("/api/hevy/scale-volume", api_hevy_scale_volume),
         web.get("/api/hevy/workouts/{key}", api_hevy_workout),
         web.post("/api/hevy/workouts/{key}/volume", api_hevy_volume),
         web.get("/api/hevy/equipment", api_hevy_equipment),

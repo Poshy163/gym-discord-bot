@@ -28,7 +28,11 @@ const snapshot = {
 
 async function dashboard(t, ...snapshots) {
   const button = {}, status = {}, filter = {}, lists = {};
-  const content = {innerHTML:'', querySelector: key => ({select:filter, '.hevy-activity':lists})[key]};
+  const scale = {focus:t.mock.fn()}, feedback = {};
+  const content = {innerHTML:'', querySelector: key => ({
+    select:filter, '.hevy-activity':lists, '[data-scale-status]':feedback,
+    '[data-hevy-scale]':content.innerHTML.includes('data-hevy-scale') ? scale : null,
+  })[key]};
   const view = {querySelector: key => ({
     '[data-hevy-refresh]':button, '[data-hevy-status]':status, '[data-hevy-content]':content
   })[key]};
@@ -38,7 +42,7 @@ async function dashboard(t, ...snapshots) {
     return Response.json(next);
   });
   await renderHevy(view);
-  return {view, button, status, filter, content, lists};
+  return {view, button, status, filter, content, lists, scale, feedback};
 }
 
 test('owner metrics distinguish stored keys, all imports and recent Discord attempts', async t => {
@@ -122,4 +126,68 @@ test('an incomplete total is labelled external load, even at zero', async t => {
   assert.match(lists.innerHTML, /0 kg external load/);
   assert.match(lists.innerHTML, /1,234.5 kg volume/);
   assert.doesNotMatch(lists.innerHTML, /0 kg volume/);
+});
+
+test('scale estimates are owner-only and refresh saved totals while retaining the active filter', async t => {
+  const off = {...snapshot, scale_volume_available:true, scale_volume:false};
+  const on = {...off, scale_volume:true, imports:[
+    {...snapshot.imports[0], stats:{volume_kg:1850.2, volume_source:'scale', weight_kg:'PRIVATE'}},
+    snapshot.imports[1],
+  ]};
+  const {button, content, feedback, filter, lists, scale} = await dashboard(
+    t, off, {enabled:true}, on, {enabled:false}, off, {...off, scale_volume_available:false},
+  );
+  assert.match(content.innerHTML, /Use my scale for Hevy volume/);
+  assert.match(content.innerHTML, /latest Home Assistant weigh-in before each workout/);
+  assert.match(content.innerHTML, /future Discord posts.*infer your weight/s);
+  assert.equal(scale.checked, false);
+  filter.value = alice;
+  filter.onchange();
+  scale.checked = true;
+  const saving = scale.onchange();
+  assert.equal(scale.disabled, true);
+  assert.equal(button.disabled, true);
+  await scale.onchange(); // ignore a second change while the first is pending
+  await saving;
+  assert.equal(scale.disabled, false);
+  assert.equal(scale.checked, true);
+  assert.equal(filter.value, alice);
+  assert.match(lists.innerHTML, /1,850.2 kg estimated volume \(scale\)/);
+  assert.doesNotMatch(lists.innerHTML, /Tuesday|PRIVATE/);
+  assert.match(feedback.textContent, /estimates are on/);
+  scale.checked = false;
+  await scale.onchange();
+  assert.doesNotMatch(lists.innerHTML, /estimated volume/);
+  assert.match(feedback.textContent, /estimates are off/);
+  assert.equal(scale.focus.mock.callCount(), 2);
+  const requests = fetch.mock.calls.map(call => call.arguments);
+  assert.deepEqual(requests.map(([path]) => path), [
+    '/api/hevy/overview', '/api/hevy/scale-volume', '/api/hevy/overview', '/api/hevy/scale-volume', '/api/hevy/overview',
+  ]);
+  for (const [index, enabled] of [[1, true], [3, false]]) {
+    assert.equal(requests[index][1].method, 'POST');
+    assert.deepEqual(JSON.parse(requests[index][1].body), {enabled});
+  }
+  await button.onclick();
+  assert.doesNotMatch(content.innerHTML, /Use my scale for Hevy volume|data-hevy-scale/);
+});
+
+test('failed scale changes restore the previous value and a refresh failure keeps a confirmed change', async t => {
+  const on = {...snapshot, scale_volume_available:true, scale_volume:true};
+  const {button, feedback, lists, scale} = await dashboard(t, on, null, {enabled:false}, null);
+  const previous = lists.innerHTML;
+  scale.checked = false;
+  await scale.onchange();
+  assert.equal(scale.checked, true);
+  assert.equal(scale.disabled, false);
+  assert.equal(button.disabled, false);
+  assert.match(feedback.textContent, /Refresh to check/);
+  assert.doesNotMatch(feedback.textContent, /SECRET/);
+  scale.checked = false;
+  await scale.onchange();
+  assert.equal(scale.checked, false);
+  assert.equal(scale.disabled, false);
+  assert.equal(button.disabled, false);
+  assert.match(feedback.textContent, /estimates are off.*Refresh to see updated totals/);
+  assert.equal(lists.innerHTML, previous);
 });

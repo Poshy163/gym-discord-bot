@@ -9,6 +9,12 @@
 .hevy-metrics .panel{display:flex;flex-direction:column;gap:5px}
 .hevy-metrics .stat{margin-top:auto;padding-top:10px}
 .hevy-metrics .panel:first-child .stat{color:var(--color);font-size:1.45rem}
+.hevy-scale{padding-block:14px}
+.hevy-scale label{min-height:36px;font-size:1rem;cursor:pointer;width:fit-content}
+.hevy-scale input{flex:none;cursor:inherit}
+.hevy-scale small{margin-left:27px;max-width:90ch}
+.hevy-scale [role=status]:not(:empty){margin-top:6px;color:var(--accent)}
+@media(pointer:coarse){.hevy-scale label{min-height:44px}}
 .hevy-accounts>small{margin-top:4px}
 .hevy-account,.hevy-event{
   display:grid;align-items:center;gap:12px;padding:15px 0;border-top:1px solid var(--line);font-size:.92rem

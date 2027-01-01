@@ -8,7 +8,10 @@ account, bot token or server.
 **Body data stays local.** The app stores manual entries and Home
 Assistant scale readings in SQLite. It never sends weigh-ins or body
 composition to Hevy or Discord. The optional Discord bridge imports
-Hevy workouts and can share those workouts with a channel.
+Hevy workouts and can share those workouts with a channel. You can opt in to
+[estimated workout volume](docs/HEVY.md#workout-volume) based on your earlier
+scale readings. Someone who knows the sets may be able to infer your weight
+from the total.
 
 ## Start the journal
 
