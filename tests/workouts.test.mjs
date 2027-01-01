@@ -36,6 +36,34 @@ test('show short workouts in seconds and do not round partial minutes away', () 
     assert.equal(duration(3691), '1h 1m 31s');
 });
 
+test('open the correct Hevy row after filtering and show both sides of a possible overlap', () => {
+    configure('Australia/Adelaide');
+    const controls = {};
+    const panel = {querySelector:key => controls[key] ??= {value:'', setAttribute(){}}};
+    const stamp = '2026-02-11T05:00:00Z';
+    const hevy = {title:'Push <A>', detail_key:'stable', started_at:stamp, set_count:4, lifts_linked:0};
+    linkedWorkouts(panel, {
+        apple:[{started_at:stamp, activity:'Strength'}, {started_at:stamp, activity:'Run'}],
+        hevy:{workouts:[{...hevy, title:'Other day'}, hevy]}, strava:{workouts:[]}, cardio:[],
+        workout_groups:[{hevy:0, apple:1}, {apple:0}, {hevy:1}],
+        hevy_review:[{hevy:1, apple:0}],
+    });
+    const results = () => controls['[data-results]'].innerHTML;
+    assert.match(results(), /data-do="hevy" data-index="0"\s+data-apple="1"/);
+    assert.doesNotMatch(results(), /Push <A>|0 lifts/);
+    controls.input.value = 'other';
+    controls['[data-review]'].onclick();
+    assert.equal(controls.input.value, '');
+    assert.equal(controls['[data-total]'].textContent, '2 workouts');
+    assert.doesNotMatch(results(), /Other day|data-apple=/);
+    assert.equal(results().match(/Possible overlap/g)?.length, 2);
+    assert.match(results(), /data-do="hevy" data-index="1"/);
+    assert.match(results(), /Push &lt;A&gt; · View exercises and sets/);
+    assert.match(results(), /4 sets/);
+    controls['[data-review]'].onclick();
+    assert.equal(controls['[data-total]'].textContent, '3 workouts');
+});
+
 test('a paired workout keeps phone metrics and the Hevy lift count under either filter', () => {
     configure('Australia/Adelaide');
     const controls = {};

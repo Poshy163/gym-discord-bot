@@ -75,13 +75,23 @@ chart range. Keep the file private. For a complete restore, use the
   from absolute loads. Set a lift goal or filter the history by exercise.
 - Manual lifts can be edited or deleted. Imported Hevy lifts are marked
   **Hevy**. Correct the source workout in Hevy.
-- **Workout history** groups a Hevy workout with its iPhone recording.
-  When starts differ by more than a second, the phone must identify Hevy
-  as the source of a strength workout with a single match and linked lifts.
-  Starts can differ by up to ten seconds when durations agree within 5%
-  and one minute. Without a saved Hevy duration, the phone can start up to
-  five seconds later. The combined entry shows the Hevy title and lifts
-  with the iPhone duration, energy and heart rate. Both originals stay intact.
+- In **Workout history**, tap a Hevy workout or press Enter on its title.
+  The exercise list shows each set in order, including warm-ups, drop sets
+  and failure sets. You can see reps, weights, perceived effort (RPE),
+  duration, distance, supersets and notes when recorded. Volume counts
+  recorded weight times reps and excludes assistance weights. Close the
+  workout to return to your current filters.
+- **Hevy** and **iPhone** can report different times. The list uses the
+  phone's duration, energy and heart rate when paired. The details show
+  both timings. The journal keeps both originals and checks for matches
+  whenever it loads Training, regardless of which source arrived first.
+- For starts more than a second apart, automatic grouping requires one
+  clear match and a strength workout attributed to Hevy on the iPhone.
+  Starts can differ by up to ten seconds with recorded sets and durations
+  within both 5% and one minute. Without a saved Hevy duration, a phone
+  delay of up to five seconds is allowed for linked weighted lifts.
+  **Review workouts** shows separate records within two minutes that
+  could be the same session. You can inspect them without changing either.
 - **Log cardio** records an activity, minutes and effort. **New program**
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.

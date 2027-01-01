@@ -489,6 +489,12 @@ def build_app(
         }
         return web.json_response(data)
 
+    async def api_hevy_workout(request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(personal_hevy.workout, db, _uid(), request.match_info["key"])
+        if data is None:
+            raise web.HTTPNotFound(text="Workout unavailable. Refresh Training to check for changes.")
+        return web.json_response(data)
+
     async def api_hevy_equipment(request: web.Request) -> web.Response:
         """The Hevy machine map for the dashboard editor.
 
@@ -565,6 +571,7 @@ def build_app(
         data = personal.summary(db, uid, tz)
         data["strava"] = personal_strava.status(db, uid)
         data["workout_groups"] = personal_workouts.groups(data)
+        data["hevy_review"] = personal_workouts.hevy_review(data)
         data["phone"] = personal_phone.status(db, uid)
         return data
 
@@ -697,6 +704,7 @@ def build_app(
         name = request.match_info["name"]
         if name not in {
             "style.css", "ui.js", "fitness.js", "app.js", "hevy.js", "hevy.css", "route-check.js",
+            "hevy-workout.js", "hevy-workout.css",
             "apple-import.js", "phone.js", "routes.js", "track.js", "street-map.js",
             "routes.css", "route-stats.js", "mapbox-logo.svg", "health.js", "health.css", "audit.js",
         }:
@@ -766,6 +774,7 @@ def build_app(
         web.post("/api/worker", api_worker),
         web.post("/api/password", api_password),
         web.get("/api/hevy/overview", api_hevy_overview),
+        web.get("/api/hevy/workouts/{key}", api_hevy_workout),
         web.get("/api/hevy/equipment", api_hevy_equipment),
         web.post("/api/hevy/equipment/set", api_hevy_equipment_set),
     ])

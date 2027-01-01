@@ -71,7 +71,23 @@ Each list shows up to 50 recent records across linked accounts before
 filtering. You can see your own workouts. Other members' workout details
 appear only when the bridge recorded a successful post for that workout.
 A later unshared edit hides those details. Unlinking clears the account's
-import records, cached totals and receipts.
+import records, cached totals, personal workout details and receipts.
+
+## Personal workout details
+
+Open **Training** and select a Hevy entry in **Workout history**. The
+worker stores ordered exercises, sets, notes and timings locally for
+the journal owner only. Opening a workout reads the local database.
+It needs neither a Discord post nor a new request to Hevy. These details
+stay available after the 200-workout summary cache rolls over.
+
+Normal imports and accepted edits save the breakdown automatically.
+Each poll also requests up to three older owner workouts missing details.
+This check does not replay posts or reinsert lifts. If a workout is
+unavailable or its edit version conflicts with the import, the journal
+shows any saved lifts and labels the limited history. Older sets without
+workout IDs appear only when a single workout matches the timestamp.
+Deleting a workout through Hevy sync removes its saved breakdown.
 
 ## Commands
 

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from app import personal, webui
+from app import hevy_client, hevy_details, personal, webui
 from app.db import Database
 from app.parser import Lift
 from app.secretbox import SecretBox
@@ -149,6 +149,86 @@ def test_legacy_lifts_are_counted_only_at_a_unique_hevy_start_without_relinking(
     assert db.hevy_get_import(OWNER, "old")["lifts_linked"] is None
     workout("second")
     assert counts() == [None, None]
+
+
+def test_workout_details_are_private_local_and_stable_after_new_imports(db):
+    url = "/api/hevy/workouts/"
+    db.meta_set(personal.OWNER, str(OWNER))
+    wid = "private-provider-id"
+    for uid in (OWNER, OTHER):
+        db.hevy_link(uid, 1, "private-credential")
+        db.hevy_mark_workout(uid, wid)
+        db.hevy_record_shape(uid, wid, None, "Upper body", STAMP.isoformat(), None)
+    session = {
+        "id": wid, "start_time": STAMP.isoformat(), "description": "private-journal-note",
+        "end_time": (STAMP + timedelta(minutes=20)).isoformat(),
+        "exercises": [{"title": "Press", "sets": [{"weight_kg": 40, "reps": 8, "rpe": 8.5},
+                                                 {"weight_kg": 40, "reps": 8, "type": "failure"}]},
+                      {"title": "Plank", "sets": [{"duration_seconds": 60}]}],
+    }
+    assert hevy_details.record(db, OWNER, wid, session, hevy_client.summarize_workout(session))
+    foreign = personal.summary(db, OTHER, TZ)["hevy"]["workouts"][0]["detail_key"]
+
+    async def run():
+        async with _client(db, login=False) as client:
+            assert (await client.get(url + foreign)).status == 401
+        async with _client(db) as client:
+            page = await _me(client)
+            row, = page["hevy"]["workouts"]
+            key = row["detail_key"]
+            assert row["set_count"] == 3 and row["duration_s"] == 1200
+            assert "private-" not in str(page)
+            assert key != foreign
+            assert (await client.get(url + foreign + "?user_id=" + str(OTHER))).status == 404
+            assert (await client.get(url + wid)).status == 404
+            async with TestClient(TestServer(client.app[webui.PHONE_RECEIVER])) as receiver:
+                assert (await receiver.get(url + key)).status == 404
+            db.hevy_mark_workout(OWNER, "new")
+            db.hevy_record_shape(OWNER, "new", None, "Other", (STAMP + timedelta(days=1)).isoformat(), None)
+            response = await client.get(url + key)
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            body = await response.json()
+            assert body["source"] == "hevy" and body["description"] == "private-journal-note"
+            assert body["duration_s"] == 1200 and body["title"] == "Upper body"
+            assert wid not in str(body) and "credential" not in str(body)
+            press, plank = body["exercises"]
+            assert press["sets"][1]["type"] == "failure" and press["sets"][0]["rpe"] == 8.5
+            assert plank["sets"][0]["duration_seconds"] == 60
+            db.hevy_retract_workout(OWNER, wid)
+            assert (await client.get(url + key)).status == 404
+
+    asyncio.run(run())
+
+
+def test_detail_fallback_keeps_order_and_never_mixes_users_manual_sets_or_ambiguous_times(db):
+    db.meta_set(personal.OWNER, str(OWNER))
+    for wid in ("old", "second"):
+        db.hevy_mark_workout(OWNER, wid)
+        db.hevy_record_shape(OWNER, wid, None, wid, STAMP.isoformat(), None)
+    db.hevy_record_import(OWNER, "second", 4)
+    squat = Lift("squat", 45, raw="hevy:Squat", reps=6)
+    pull = Lift("pull up", 15, bodyweight_add=True, raw="hevy:Pull Up")
+    db.add_lifts(1, OWNER, "me", [squat, squat, pull, squat], logged_at=STAMP, hevy_workout_id="second")
+    db.add_lifts(1, OTHER, "someone", [pull], logged_at=STAMP, hevy_workout_id="second")
+    db.add_lifts(1, OWNER, "me", [pull, Lift("manual", 33)], logged_at=STAMP)
+
+    async def run():
+        async with _client(db) as client:
+            links = {w["title"]: "/api/hevy/workouts/" + w["detail_key"]
+                     for w in (await _me(client))["hevy"]["workouts"]}
+            assert (await (await client.get(links["old"])).json())["source"] == "missing"
+            linked = await (await client.get(links["second"])).json()
+            assert linked["source"] == "linked"
+            a, b, c = linked["exercises"]
+            assert a["title"] == c["title"] == "Squat" and len(a["sets"]) == 2
+            assert len(c["sets"]) == 1 and c["sets"][0]["reps"] == 6
+            assert b["kind"] == "bodyweight_weighted" and b["sets"][0]["reps"] is None
+            db.hevy_record_shape(OWNER, "second", None, "second", (STAMP + timedelta(days=1)).isoformat(), None)
+            legacy = await (await client.get(links["old"])).json()
+            assert legacy["source"] == "legacy"
+            assert [item["title"] for item in legacy["exercises"]] == ["Pull Up"]
+
+    asyncio.run(run())
 
 
 def test_phone_json_import_is_authenticated_and_local_to_the_owner(db):

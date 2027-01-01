@@ -4,6 +4,7 @@ import {
 import {importApple} from './apple-import.js';
 import {showRoute, prepareTrack} from './routes.js';
 import {setupChecks} from './route-check.js';
+import {showHevyWorkout} from './hevy-workout.js';
 
 const number = value => Number(value).toLocaleString(undefined, {maximumFractionDigits: 2});
 const amount = (value, unit) => value == null ? '—' : `${number(value)} ${unit}`;
@@ -185,26 +186,37 @@ export function workoutHistory(data) {
         if (hevy) {
             const count = hevy.lifts_linked ?? hevy.same_time_lifts;
             const note = hevy.lifts_linked == null ? ' at this time' : '';
-            details.push(count == null ? 'Lift count unavailable' : count + (count === 1 ? ' lift' : ' lifts') + note);
+            if (hevy.set_count != null && hevy.set_count !== count) {
+                details.push(hevy.set_count + (hevy.set_count === 1 ? ' set' : ' sets'));
+            }
+            if (count != null && (count || !hevy.set_count)) {
+                details.push(count + (count === 1 ? ' lift' : ' lifts') + note);
+            } else if (hevy.set_count == null) details.push('Lift count unavailable');
         }
         return {ref, start, source, name, details, apple, hevy, strava, cardio};
     }).sort((a, b) => (Date.parse(b.start) || 0) - (Date.parse(a.start) || 0));
 }
 
-function workoutRow({ref, start, name, source, details, apple, hevy, strava, cardio}) {
+function workoutRow({ref, start, name, source, details, apple, hevy, strava, cardio, review}) {
     const seconds = apple?.duration_s ?? (strava?.duration_s || hevy?.duration_s ||
         (cardio ? cardio.minutes * 60 : null));
     const distance = apple?.distance_m ?? strava?.distance_m;
     const metric = (label, value) => `<div><small>${label}</small>${value}</div>`;
     const time = fmt(start, {hour:'numeric', minute:'2-digit', second:'2-digit'});
+    const heading = hevy?.detail_key ?
+        `<button type="button" class="workout-title" data-do="hevy" data-index="${ref.hevy}"
+            ${apple ? `data-apple="${ref.apple}"` : ''} aria-haspopup="dialog"
+            aria-label="${esc(name)} · View exercises and sets for ${esc(date(start))} at ${esc(time)}">
+            <strong>${esc(name)}</strong>${icon('chevron')}</button>` : `<strong>${esc(name)}</strong>`;
     const log = cardio ? `<div class="row workout-log">
         <small>${esc(segments(cardio))} · ${esc(difficulty[cardio.difficulty] ?? cardio.difficulty)}</small>
         ${controls('cardio', ref.cardio, cardio.activity, !cardio.multi)}</div>` : '';
     return `<li class="workout">
         <div class="workout-time">${esc(date(start))}<small>${esc(time)}</small></div>
-        <div class="workout-name"><strong>${esc(name)}</strong>
+        <div class="workout-name">${heading}
             ${details.length ? `<small>${esc(details.join(' · '))}</small>` : ''}
             <small class="accent">${esc(source)}</small>
+            ${review ? '<small class="workout-overlap">Possible overlap</small>' : ''}
             ${apple?.has_route ? `<button type="button" class="workout-route" data-do="route" data-index="${ref.apple}"
                 aria-label="View route for ${esc(name)} on ${esc(date(start))} at ${esc(time)}">${icon('route')} View route</button>` : ''}</div>
         <div class="workout-stats">
@@ -218,6 +230,10 @@ function workoutRow({ref, start, name, source, details, apple, hevy, strava, car
 
 export function linkedWorkouts(panel, data) {
     const all = workoutHistory(data);
+    const review = data.hevy_review || [];
+    const appleReview = new Set(review.map(r => r.apple));
+    const hevyReview = new Set(review.map(r => r.hevy));
+    for (const w of all) w.review = appleReview.has(w.ref.apple) || hevyReview.has(w.ref.hevy);
     const sync = [['Hevy', data.hevy], ['Strava', data.strava]]
         .filter(([, account]) => account.last_synced_at)
         .map(([label, account]) => label + ' synced ' + dateTime(account.last_synced_at));
@@ -231,11 +247,16 @@ export function linkedWorkouts(panel, data) {
         <div class="actions"><h2>Workout history</h2><span class="tag" data-total aria-live="polite"></span></div>
         <a class="link" href="/settings#iphone">${icon('refresh')} iPhone sync</a>
         </div>
+        ${review.length ? `<div class="row workout-warning">
+            <span>${number(review.length)} possible iPhone and Hevy ${review.length === 1 ? 'overlap' : 'overlaps'}.
+            These recordings are still counted separately.</span>
+            <button type="button" class="link" data-review>Review workouts</button></div>` : ''}
         <div class="actions workout-filter">
             <input type="search" placeholder="Search workouts, dates or devices" aria-label="Search workouts">
             <select aria-label="Filter by source"><option value="">All sources</option>${sources}
             ${routes ? `<option value="routes">With GPS routes (${routes})</option>` : ''}
-            ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}</select>
+            ${matched ? `<option value="matched">Multiple sources (${matched})</option>` : ''}
+            ${review.length ? '<option value="review">Possible overlaps</option>' : ''}</select>
             ${routes ? `<button data-routes aria-pressed="false">${icon('route')} GPS routes (${number(routes)})</button>` : ''}
             ${routes ? '<button data-check-gps>Check GPS</button>' : ''}
         </div>
@@ -264,9 +285,11 @@ export function linkedWorkouts(panel, data) {
     }
     function filter() {
         find('[data-routes]')?.setAttribute('aria-pressed', String(source.value === 'routes'));
+        if (review.length) find('[data-review]').textContent = source.value === 'review' ? 'Show all workouts' : 'Review workouts';
         const query = search.value.toLowerCase().trim();
         results = all.filter(w => {
             if (source.value === 'matched' && Object.keys(w.ref).length < 2) return false;
+            if (source.value === 'review' && !w.review) return false;
             if (source.value === 'routes' && !w.apple?.has_route) return false;
             if (source.value in sourceLabels && !(source.value in w.ref)) return false;
             if (!query) return true;
@@ -286,6 +309,11 @@ export function linkedWorkouts(panel, data) {
         render(0);
     }
     search.oninput = source.onchange = filter;
+    if (review.length) find('[data-review]').onclick = () => {
+        source.value = source.value === 'review' ? '' : 'review';
+        search.value = '';
+        filter();
+    };
     if (routes) find('[data-routes]').onclick = () => {
         source.value = source.value === 'routes' ? '' : 'routes';
         filter();
@@ -502,9 +530,13 @@ export function renderFitness(view, tab, data) {
     else nutrition(page, data);
     view.replaceChildren(page);
     page.addEventListener('click', event => {
-        const btn = event.target.closest('[data-do]');
+        let btn = event.target.closest('[data-do]');
+        if (!btn && !event.target.closest('button, a, input, select, label') && !window.getSelection()?.toString()) {
+            btn = event.target.closest('.workout')?.querySelector('.workout-title');
+        }
         if (!btn) return;
         const {do: action, index: i} = btn.dataset;
+        if (action === 'hevy') return showHevyWorkout(data.hevy.workouts[i], data.apple[btn.dataset.apple], btn);
         if (action === 'sync') return syncStrava(btn);
         if (action === 'apple') return importApple();
         if (action === 'route') return showRoute(data.apple[i]);

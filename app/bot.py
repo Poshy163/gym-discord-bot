@@ -85,7 +85,7 @@ from .features import INTEGRATION_COMMANDS
 from . import food_lookup
 from . import gemini_client
 from . import ha_client
-from . import hevy_client, hevy_feed, hevy_stats
+from . import hevy_client, hevy_details, hevy_feed, hevy_stats
 from .member_names import MemberNames
 from . import nutrition
 from . import protein as protein_mod
@@ -15802,6 +15802,7 @@ def _hevy_import_workout(
                                        ledger["started_at"], ledger["updated_at"]):
                 db.hevy_record_shape(user_id, wid, *shape)
             hevy_stats.record(db, user_id, wid, summary)
+            hevy_details.record(db, user_id, wid, workout, summary, templates)
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Hevy: failed to stamp shape for %s", wid)
 
@@ -15998,6 +15999,7 @@ async def _hevy_apply_event(
             summary.get("start_time"), new_stamp,
         )
         hevy_stats.record(db, user_id, wid, summary)
+        hevy_details.record(db, user_id, wid, workout, summary, templates, stamp=new_stamp)
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: failed to re-stamp shape for %s", wid)
     after = db.bests_for_equipment(user_id, old_equips | new_equips, hevy_only=True)
@@ -16018,7 +16020,7 @@ async def _hevy_apply_event(
 _HEVY_SHAPE_BACKFILL_PER_POLL = 5
 
 
-async def _hevy_backfill_shapes(account_row, api_key: str) -> int:
+async def _hevy_backfill_shapes(account_row, api_key: str, templates=None) -> int:
     """Trickle-fill shapes for workouts imported before shape stamping existed.
 
     The page-1 self-heal only reaches a member's ten most recent workouts;
@@ -16059,10 +16061,40 @@ async def _hevy_backfill_shapes(account_row, api_key: str) -> int:
             summary.get("start_time"), summary.get("updated_at"),
         )
         hevy_stats.record(db, user_id, wid, summary)
+        hevy_details.record(db, user_id, wid, workout, summary, templates)
         filled += 1
     if filled:
         LOG.info("Hevy: backfilled %d workout shape(s) for %s", filled, user_id)
     return filled
+
+
+async def _hevy_backfill_details(row, api_key: str, templates) -> None:
+    """Fill old owner imports without replaying lifts, edits or feed deliveries."""
+    uid = int(row["user_id"])
+    for wid in hevy_details.pending(db, uid, limit=3):
+        if not db.hevy_link_current(uid, row["linked_at"]):
+            return
+        try:
+            workout = await bot.loop.run_in_executor(
+                None, lambda wid=wid: hevy_client.fetch_workout(api_key, wid),
+            )
+        except hevy_client.HevyError:
+            if db.hevy_link_current(uid, row["linked_at"]):
+                hevy_details.defer(db, uid, wid)
+            return  # stop on transient errors or rate limiting
+        if not db.hevy_link_current(uid, row["linked_at"]):
+            return
+        if workout is None:
+            # A 404 here cannot authorise changing the original ledger.
+            hevy_details.defer(db, uid, wid, unavailable=True)
+            continue
+        try:
+            summary = hevy_client.summarize_workout(workout)
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            hevy_details.defer(db, uid, wid)
+            continue
+        if not hevy_details.record(db, uid, wid, workout, summary, templates):
+            hevy_details.defer(db, uid, wid)
 
 
 #: Pages of /workouts the deep-history walk fetches per account per poll.
@@ -16457,7 +16489,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     # Trickle-fill shapes for pre-stamping imports (a few GETs per poll until
     # every historical workout has one and /hevy routines sees full history).
     try:
-        await _hevy_backfill_shapes(row, api_key)
+        await _hevy_backfill_shapes(row, api_key, templates)
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: shape backfill failed for %s", user_id)
 
@@ -16472,6 +16504,13 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
         )
     except Exception:  # pragma: no cover - defensive
         LOG.exception("Hevy: deep backfill failed for %s", user_id)
+
+    if not current():
+        return result
+    try:
+        await _hevy_backfill_details(row, api_key, templates)
+    except Exception as exc:  # noqa: BLE001 - keep optional details independent of sync status
+        LOG.warning("Hevy: detail backfill failed (%s).", type(exc).__name__)
 
     if not current():
         return result

@@ -10,7 +10,7 @@ from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 
-from . import ha_client, personal_apple, personal_fitness, personal_health, tdee
+from . import ha_client, personal_apple, personal_fitness, personal_health, personal_hevy, tdee
 from .db import Database
 
 OWNER = "personal_owner_v1"
@@ -99,25 +99,7 @@ def summary(db: Database, uid: int, tz) -> dict:
     } for m in ha_client.METRICS if m.key != "weight"]
     hevy = db.hevy_get(uid)
     with db._conn() as c:
-        # Legacy lifts have a Hevy marker but no workout ID. Report a
-        # same-time count only for a unique start, never as a durable link.
-        workouts = [dict(row) for row in c.execute("""
-            WITH legacy AS (
-                SELECT julianday(logged_at) AS stamp, count(*) AS n FROM lifts
-                WHERE user_id=:owner AND hevy_workout_id IS NULL AND raw LIKE 'hevy:%'
-                GROUP BY stamp
-            )
-            SELECT h.title, h.started_at, h.lifts_linked, s.duration_seconds AS duration_s,
-                   CASE WHEN h.lifts_linked IS NULL AND legacy.n IS NOT NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM hevy_imported other WHERE other.user_id=h.user_id
-                           AND other.workout_id<>h.workout_id AND julianday(other.started_at)=legacy.stamp
-                       ) THEN legacy.n END AS same_time_lifts
-            FROM hevy_imported h LEFT JOIN legacy ON legacy.stamp=julianday(h.started_at)
-            LEFT JOIN hevy_workout_stats s ON s.user_id=h.user_id AND s.workout_id=h.workout_id
-            WHERE h.user_id=:owner AND h.retracted_at IS NULL AND h.started_at IS NOT NULL
-            ORDER BY h.started_at DESC
-        """, {"owner": uid})]
+        workouts = personal_hevy.history(c, uid)
         apple = []
         for row in c.execute("""
             SELECT w.activity, w.started_at, w.ended_at, w.duration_s, w.distance_m,

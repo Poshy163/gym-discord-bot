@@ -1,10 +1,104 @@
-"""Read-only Hevy bridge overview for the authenticated dashboard owner."""
+"""Read-only bridge overview and private, owner-scoped Hevy training history."""
 from __future__ import annotations
 
-from . import hevy_stats
+from hashlib import sha256
+from itertools import groupby
+
+from . import hevy_details, hevy_stats
 from .db import Database, _parse_iso
 
 RECENT = 50
+
+
+def _history(conn, uid):
+    # The recent stats cache rolls over. Prefer the owner's saved workout
+    # for long-term matching. Never send the set payload with /api/me.
+    return conn.execute("""
+        WITH legacy AS (
+            SELECT julianday(logged_at) AS stamp, count(*) AS n FROM lifts
+            WHERE user_id=:owner AND hevy_workout_id IS NULL AND raw LIKE 'hevy:%'
+            GROUP BY stamp
+        )
+        SELECT h.workout_id, h.title, h.started_at, h.lifts_linked,
+               coalesce(d.duration_s, s.duration_seconds) AS duration_s,
+               coalesce(d.set_count, s.set_count) AS set_count,
+               CASE WHEN h.lifts_linked IS NULL AND legacy.n IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM hevy_imported other WHERE other.user_id=h.user_id
+                       AND other.workout_id<>h.workout_id AND julianday(other.started_at)=legacy.stamp
+                   ) THEN legacy.n END AS same_time_lifts
+        FROM hevy_imported h LEFT JOIN legacy ON legacy.stamp=julianday(h.started_at)
+        LEFT JOIN hevy_workout_details d ON d.user_id=h.user_id AND d.workout_id=h.workout_id
+            AND d.updated_at IS h.updated_at AND d.payload IS NOT NULL
+        LEFT JOIN hevy_workout_stats s ON s.user_id=h.user_id AND s.workout_id=h.workout_id
+        WHERE h.user_id=:owner AND h.retracted_at IS NULL AND h.started_at IS NOT NULL
+        ORDER BY h.started_at DESC
+    """, {"owner": uid})
+
+
+def _detail_key(uid, wid):
+    # A stable reference across sorting, refreshes and edits. Authentication
+    # and the owner filter are enforced independently of this public handle.
+    return sha256(f"{uid}:{wid}".encode()).hexdigest()[:32]
+
+
+def history(conn, uid: int) -> list[dict]:
+    result = []
+    for row in _history(conn, uid):
+        item = dict(row)
+        item["detail_key"] = _detail_key(uid, item.pop("workout_id"))
+        result.append(item)
+    return result
+
+
+def _saved_lifts(conn, uid, row):
+    """Recover older imports without attaching same-time manual or unrelated sets."""
+    fields = "SELECT equipment, raw, weight_kg, bodyweight_add, reps FROM lifts WHERE user_id=?"
+    if row["same_time_lifts"]:
+        source = "legacy"
+        rows = conn.execute(fields + """
+            AND hevy_workout_id IS NULL AND raw LIKE 'hevy:%'
+            AND julianday(logged_at)=julianday(?) ORDER BY id
+        """, (uid, row["started_at"]))
+    else:
+        source = "linked"
+        rows = conn.execute(fields + " AND hevy_workout_id=? ORDER BY id", (uid, row["workout_id"]))
+
+    def exercise(lift):
+        raw = lift["raw"] or ""
+        title = raw[5:].strip() if raw[:5].casefold() == "hevy:" else ""
+        return title or lift["equipment"], bool(lift["bodyweight_add"])
+
+    # Contiguous blocks only. Two visits to the same exercise must not
+    # silently move intervening sets to the end of the workout.
+    exercises = []
+    for (name, added), block in groupby(rows, key=exercise):
+        exercises.append({
+            "title": name, "kind": "bodyweight_weighted" if added else None,
+            "superset_id": None, "notes": None, "rest_seconds": None,
+            "sets": [{"type": None, "weight_kg": s["weight_kg"], "reps": s["reps"],
+                      "rpe": None, "duration_seconds": None, "distance_meters": None,
+                      "custom_metric": None} for s in block],
+        })
+    return {"source": source if exercises else "missing", "description": None,
+            "exercises": exercises}
+
+
+def workout(db: Database, uid: int, key: str) -> dict | None:
+    """Read one workout and its sets locally from a single consistent snapshot."""
+    if len(key) != 32:
+        return None
+    with db._read_snapshot() as conn:
+        row = next((r for r in _history(conn, uid) if _detail_key(uid, r["workout_id"]) == key), None)
+        if row is None:
+            return None
+        data = hevy_details.read(conn, uid, row["workout_id"])
+        if data is None:
+            data = _saved_lifts(conn, uid, row)
+        else:
+            data["source"] = "hevy"
+        return {**data, "title": row["title"], "started_at": row["started_at"],
+                "duration_s": row["duration_s"]}
 
 
 def _label(value: str | None) -> str | None:

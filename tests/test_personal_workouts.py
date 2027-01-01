@@ -1,8 +1,10 @@
 """Cross-source matching never drops a recording or rewrites its data."""
 
 from copy import deepcopy
+from datetime import UTC
 
-from app.personal_workouts import groups
+from app.personal_training_audit import _overlaps
+from app.personal_workouts import groups, hevy_review
 
 START = "2025-04-01T08:00:00+00:00"
 WATCH = {
@@ -24,6 +26,61 @@ def _check(*, apple=(), hevy=(), strava=(), cardio=()):
         indices = sorted(row[source] for row in history if source in row)
         assert indices == list(range(len(recordings)))
     return history
+
+
+def _review(apple, hevy):
+    history = _check(apple=apple, hevy=hevy)
+    data = {"apple": apple, "hevy": {"workouts": hevy}, "workout_groups": history}
+    before = deepcopy(data)
+    review = hevy_review(data)
+    assert data == before
+    return review
+
+
+def test_bodyweight_workout_regroups_as_both_sources_and_saved_sets_arrive():
+    phone = dict(WATCH, activity="Functional Strength Training", source_name=" Hevy ",
+                 started_at="2025-04-02T00:00:06Z", ended_at="2025-04-02T00:10:06Z")
+    hevy = dict(HEVY, started_at="2025-04-01T23:59:57Z", set_count=6, duration_s=600)
+    pair = [{"apple": 0, "hevy": 0}]
+    # Either source may arrive first, and a later sync may supply missing details.
+    for first in ("apple", "hevy"):
+        data = {"apple": [phone], "hevy": [hevy]}
+        assert _check(**{first: data[first]}) == [{first: 0}]
+        assert _check(**data) == pair
+        assert _review(**data) == []
+    for missing in ({"duration_s": None}, {"duration_s": 300}, {"set_count": 0}, {"set_count": None}):
+        pending = dict(hevy, **missing)
+        assert _check(apple=[phone], hevy=[pending]) == [{"apple": 0}, {"hevy": 0}]
+        assert _review([phone], [pending]) == pair
+    # The five-second exception without duration still requires linked lifts.
+    assert _review([dict(phone, started_at="2025-04-02T00:00:01Z")],
+                   [dict(hevy, duration_s=None)]) == pair
+
+
+def test_hevy_review_matches_audit_window_rejecting_unrelated_walks_and_invalid_dates():
+    hevy = dict(HEVY, started_at=START, lifts_linked=4)
+    for offset, expected in (("07:58:00", True), ("08:02:00", True), ("08:02:00.100", False)):
+        for activity, source, eligible in (("Strength", "Watch", True), ("Mixed Cardio", " HeVy ", True),
+                                           ("Outdoor Walk", "Watch", False)):
+            phone = dict(WATCH, started_at=f"2025-04-01T{offset}Z", activity=activity, source_name=source)
+            sources = {"apple": [phone], "hevy": [hevy]}
+            groups_to_check = _check(**sources)
+            review = _review(**sources)
+            assert review == ([{"apple": 0, "hevy": 0}] if eligible and expected else [])
+            assert len(_overlaps(sources, groups_to_check, UTC)) == len(review)
+    assert not _review([dict(WATCH, activity="Strength", started_at=None)], [hevy])
+    assert not _review([dict(WATCH, activity="Strength")], [dict(hevy, started_at="invalid")])
+
+
+def test_hevy_review_keeps_ambiguous_candidates_without_flagging_the_linked_pair():
+    phone = dict(WATCH, source_name="Hevy", activity="Strength", started_at="2025-04-01T08:00:04Z")
+    hevy = dict(HEVY, started_at=START, set_count=6, duration_s=596)
+    assert _review([WATCH, phone], [hevy, hevy]) == [{"apple": 1, "hevy": 0}, {"apple": 1, "hevy": 1}]
+    assert _review([phone, phone], [hevy]) == [{"apple": 0, "hevy": 0}, {"apple": 1, "hevy": 0}]
+    exact = dict(hevy, started_at=phone["started_at"])
+    assert _review([phone], [hevy, exact]) == [{"apple": 0, "hevy": 0}]
+    assert _review([phone], [exact, hevy]) == [{"apple": 0, "hevy": 1}]
+    assert _review([phone, dict(phone, started_at=START)], [hevy, exact]) == [{"apple": 0, "hevy": 0}]
 
 
 def test_hevy_rounding_offset_and_zero_lifts():

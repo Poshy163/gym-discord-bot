@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime
 
+REVIEW_SECONDS = 120
+
 
 def _time(value):
     try:
@@ -47,22 +49,28 @@ def _same_strava(apple, strava):
     return bool(duration and abs(apple["duration_s"] - duration) <= 2)
 
 
-def _matches(left, right, same, *, window=1):
-    """Require a unique candidate on both sides of the start-time window."""
-    by_second = defaultdict(list)
+def _candidates(left, right, same, window):
+    """Only scan the start's time bucket and its two neighbours."""
+    buckets = defaultdict(list)
     for j, row in enumerate(right):
         start = _time(row.get("started_at"))
         if start is not None:
-            by_second[int(start)].append((start, j))
-    candidates = {}
-    uses = Counter()
+            buckets[int(start // window)].append((start, j))
     for i, row in enumerate(left):
         start = _time(row.get("started_at"))
         if start is None:
             continue
-        indices = [j for second in range(int(start) - window, int(start) + window + 1)
-                   for other, j in by_second.get(second, ())
-                   if abs(start - other) <= window and same(row, right[j])]
+        bucket = int(start // window)
+        yield i, [j for key in (bucket - 1, bucket, bucket + 1)
+                  for other, j in buckets.get(key, ())
+                  if abs(start - other) <= window and same(row, right[j])]
+
+
+def _matches(left, right, same, *, window=1):
+    """Require a unique candidate on both sides of the start-time window."""
+    candidates = {}
+    uses = Counter()
+    for i, indices in _candidates(left, right, same, window):
         uses.update(indices)
         if len(indices) == 1:
             candidates[i] = indices[0]
@@ -74,18 +82,36 @@ def _hevy_candidate(apple, _hevy):
             or _activity_key(apple.get("activity")) == "strength")
 
 
+def hevy_review(data: dict) -> list[dict]:
+    """Flag nearby recordings in separate sessions without forcing a match."""
+    sessions = {(src, index): session for session, group in enumerate(data["workout_groups"])
+                for src, index in group.items() if src in ("apple", "hevy")}
+    flagged = {}
+    for i, indices in _candidates(data["apple"], data["hevy"]["workouts"], _hevy_candidate, REVIEW_SECONDS):
+        for j in indices:
+            # Two nearby sessions may each have both sources. As in the
+            # audit, count a pair of sessions only once in the warning.
+            a, b = sessions["apple", i], sessions["hevy", j]
+            if a != b:
+                flagged.setdefault((min(a, b), max(a, b)), {"apple": i, "hevy": j})
+    return list(flagged.values())
+
+
 def _hevy_drift(apple, hevy):
     """Corroborate a small clock difference between Hevy and its Health export."""
     if ((apple.get("source_name") or "").strip().casefold() != "hevy"
-            or _activity_key(apple.get("activity")) != "strength"
-            or not hevy.get("lifts_linked")):
+            or _activity_key(apple.get("activity")) != "strength"):
         return False
     start = _time(apple["started_at"])
     duration = hevy.get("duration_s")
+    weighted = (hevy.get("lifts_linked") or 0) > 0
     if duration is None:
-        # Older workouts can age out of the Hevy stats cache. Only allow a
-        # short delay in the phone copy when we cannot compare durations.
-        return 1 < start - _time(hevy["started_at"]) <= 5
+        # Without a duration require a linked lift and a short phone delay.
+        return weighted and 1 < start - _time(hevy["started_at"]) <= 5
+    # Bodyweight-only sessions have sets but no imported weighted lifts.
+    # Require both the original sets and matching times in that case.
+    if not weighted and (hevy.get("set_count") or 0) <= 0:
+        return False
     end = _time(apple.get("ended_at"))
     # The phone reports active time separately from elapsed time across pauses.
     lengths = (apple.get("duration_s"), end - start if end is not None else None)

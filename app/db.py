@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import config as _config
-from . import hevy_stats
+from . import hevy_details, hevy_stats
 from . import targets
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1091,7 +1091,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
     ON web_sessions (expires_at);
-""" + hevy_stats.SCHEMA
+""" + hevy_stats.SCHEMA + hevy_details.SCHEMA
 
 
 class _Keep:
@@ -1431,6 +1431,7 @@ class Database:
                 self._connection.execute(
                     "ALTER TABLE hevy_imported ADD COLUMN retracted_at TEXT"
                 )
+            self._connection.execute(hevy_details.INVALIDATE)
             # Lift provenance for the events sync. The index lives HERE, not in
             # SCHEMA: executescript runs before this ALTER on an upgrade, so a
             # SCHEMA index would reference a column that doesn't exist yet —

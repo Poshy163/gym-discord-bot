@@ -4,7 +4,7 @@ from collections import Counter
 from datetime import datetime
 from hashlib import sha256
 
-from .personal_workouts import _activity_key, _time
+from .personal_workouts import REVIEW_SECONDS, _activity_key, _hevy_candidate, _time
 
 _SOURCE = {"apple": "Apple", "hevy": "Hevy", "strava": "Strava", "cardio": "cardio"}
 
@@ -24,15 +24,15 @@ def _note(tz, stamp, reason):
 
 
 def _similar(left, right, gap):
-    """Review hints only. Hevy has no end time, so require a stronger start match."""
+    """Review hints only. Use the same iPhone/Hevy rule as Training."""
     start_a, _, source_a, a = left
     start_b, _, source_b, b = right
     if "hevy" in (source_a, source_b):
         if source_a == source_b:
             return gap <= 1 or (gap <= 60 and a.get("title") and a["title"] == b.get("title"))
-        other = b if source_a == "hevy" else a
-        return gap <= 60 and (_activity_key(other.get("activity") or "") == "strength"
-                              or (other.get("source_name") or "").casefold() == "hevy")
+        other, hevy = (b, a) if source_a == "hevy" else (a, b)
+        window = REVIEW_SECONDS if "apple" in (source_a, source_b) else 60
+        return gap <= window and _hevy_candidate(other, hevy)
 
     sports = {_activity_key(w.get("activity") or "") for w in (a, b)}
     if len(sports) > 1 and not sports.intersection({"workout", "other", "exercise"}):
@@ -67,7 +67,7 @@ def _overlaps(sources, groups, tz):
         for j in range(i - 1, -1, -1):
             left = entries[j]
             gap = right[0] - left[0]
-            if gap > 120:
+            if gap > REVIEW_SECONDS:
                 break
             key = tuple(sorted((left[1], right[1])))
             if key[0] == key[1] or key in flagged or not _similar(left, right, gap):
