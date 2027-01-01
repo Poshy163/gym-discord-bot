@@ -165,6 +165,8 @@ class Lift:
     # bot only auto-stores structured lift lines, but explicit commands can
     # still use free-form parses.
     structured: bool = True
+    # The recorded kg reduce the load and cannot be a weight record.
+    hevy_assisted: bool = False
 
 
 def _eval_plate_expr(expr: str) -> float | None:

@@ -495,6 +495,21 @@ def build_app(
             raise web.HTTPNotFound(text="Workout unavailable. Refresh Training to check for changes.")
         return web.json_response(data)
 
+    async def api_hevy_volume(request: web.Request) -> web.Response:
+        body = await _json_body(request)
+        if set(body) != {"volume_kg", "volume_version"} or not isinstance(body["volume_version"], str):
+            raise web.HTTPBadRequest(text="Supply the workout version and total volume.")
+        try:
+            data = await asyncio.to_thread(
+                personal_hevy.set_volume, db, _uid(), request.match_info["key"],
+                body["volume_version"], body["volume_kg"],
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        if data is None:
+            raise web.HTTPNotFound(text="Full workout unavailable. Reopen Training to check for changes.")
+        return web.json_response(data)
+
     async def api_hevy_equipment(request: web.Request) -> web.Response:
         """The Hevy machine map for the dashboard editor.
 
@@ -775,6 +790,7 @@ def build_app(
         web.post("/api/password", api_password),
         web.get("/api/hevy/overview", api_hevy_overview),
         web.get("/api/hevy/workouts/{key}", api_hevy_workout),
+        web.post("/api/hevy/workouts/{key}/volume", api_hevy_volume),
         web.get("/api/hevy/equipment", api_hevy_equipment),
         web.post("/api/hevy/equipment/set", api_hevy_equipment_set),
     ])

@@ -71,7 +71,10 @@ function workoutStats(stats) {
   if (Number.isFinite(set_count)) values.push(count(set_count, 'set') +
     (Number.isFinite(warmup_set_count) ? ` (${count(warmup_set_count, 'warm-up')})` : ''));
   if (Number.isFinite(total_reps)) values.push(count(total_reps, 'rep'));
-  if (Number.isFinite(volume_kg)) values.push(`${volume_kg.toLocaleString('en-AU')} kg volume`);
+  if (Number.isFinite(volume_kg)) {
+    const label = stats.volume_source === 'partial' ? 'external load' : 'volume';
+    values.push(`${volume_kg.toLocaleString('en-AU', {maximumFractionDigits:1})} kg ${label}`);
+  }
   if (Number.isFinite(distance_m)) values.push(distance_m >= 1000 ?
     `${(distance_m / 1000).toLocaleString('en-AU')} km` : `${distance_m} m`);
   if (Number.isFinite(best_rpe)) values.push(`Peak RPE ${best_rpe}`);

@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS hevy_workout_stats (
     duration_seconds INTEGER,
     exercise_count INTEGER,
     volume_kg REAL,
+    volume_partial INTEGER,
     best_rpe REAL,
     distance_m REAL,
     warmup_set_count INTEGER,
@@ -47,7 +48,7 @@ def _lookup(conn, uid, wid):
     # it is eligible but has no cached totals yet.
     return conn.execute(f"""
         SELECT s.set_count, s.total_reps, s.duration_seconds, s.exercise_count,
-               s.volume_kg, s.best_rpe, s.distance_m, s.warmup_set_count
+               s.volume_kg, s.best_rpe, s.distance_m, s.warmup_set_count, s.volume_partial
         FROM hevy_imported h JOIN hevy_account a USING (user_id)
         LEFT JOIN hevy_workout_stats s USING (user_id, workout_id)
         WHERE h.user_id=? AND h.workout_id=? AND h.retracted_at IS NULL AND (
@@ -65,6 +66,7 @@ def record(db, uid: int, wid: str, summary: dict) -> bool:
         values = tuple(_value(k, summary.get(k)) for k in _FIELDS)
         if all(v is None for v in values):
             return False
+        values += (int(summary.get("volume_source") == "partial"),)
         with db._conn() as conn:
             previous = _lookup(conn, uid, wid)
             if previous is None or tuple(previous) == values:
@@ -72,8 +74,8 @@ def record(db, uid: int, wid: str, summary: dict) -> bool:
             conn.execute("""
                 INSERT OR REPLACE INTO hevy_workout_stats
                 (user_id, workout_id, set_count, total_reps, duration_seconds, exercise_count,
-                 volume_kg, best_rpe, distance_m, warmup_set_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 volume_kg, best_rpe, distance_m, warmup_set_count, volume_partial)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (uid, wid, *values))
             conn.execute("""
                 DELETE FROM hevy_workout_stats WHERE user_id=? AND workout_id IN (
@@ -97,6 +99,9 @@ def read(conn, uid: int, wid: str) -> dict | None:
         row = _lookup(conn, uid, wid)
     except sqlite3.OperationalError:
         return None
-    if row is None or all(value is None for value in row):
+    if row is None or all(value is None for value in row[:-1]):
         return None
-    return dict(zip(_FIELDS, row, strict=True))
+    stats = dict(zip(_FIELDS, row[:-1], strict=True))
+    if row[-1]:
+        stats["volume_source"] = "partial"
+    return stats

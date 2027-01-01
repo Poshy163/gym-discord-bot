@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS lifts (
     -- one-shots parse raw[5:] as the exercise title and future _vN passes are
     -- committed to the same format. This column is what lets an edit or
     -- deletion in Hevy find exactly the rows it produced.
-    hevy_workout_id TEXT
+    hevy_workout_id TEXT,
+    hevy_assisted INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_lifts_user_equip
@@ -1432,6 +1433,9 @@ class Database:
                     "ALTER TABLE hevy_imported ADD COLUMN retracted_at TEXT"
                 )
             self._connection.execute(hevy_details.INVALIDATE)
+            if not any(row["name"] == "volume_partial" for row in
+                       self._connection.execute("PRAGMA table_info(hevy_workout_stats)")):
+                self._connection.execute("ALTER TABLE hevy_workout_stats ADD COLUMN volume_partial INTEGER")
             # Lift provenance for the events sync. The index lives HERE, not in
             # SCHEMA: executescript runs before this ALTER on an upgrade, so a
             # SCHEMA index would reference a column that doesn't exist yet —
@@ -1445,6 +1449,23 @@ class Database:
                 self._connection.execute(
                     "ALTER TABLE lifts ADD COLUMN hevy_workout_id TEXT"
                 )
+            if lift_cols and "hevy_assisted" not in lift_cols:
+                # Older imports kept the original name but not the template.
+                # Only flag explicit assistance. Never rewrite the logged kg.
+                with self._conn() as conn:
+                    conn.execute("ALTER TABLE lifts ADD COLUMN hevy_assisted INTEGER NOT NULL DEFAULT 0")
+                    conn.execute("""
+                        UPDATE lifts SET hevy_assisted=1 WHERE bodyweight_add=0 AND
+                            (raw LIKE 'hevy:%(Assisted)' OR raw LIKE 'hevy:Assisted %'
+                             OR lower(raw) IN ('hevy:pull up (band)', 'hevy:chin up (band)'))
+                    """)
+                    conn.execute("""
+                        UPDATE hevy_workout_stats SET volume_kg=NULL
+                        WHERE (user_id, workout_id) IN (
+                            SELECT user_id, hevy_workout_id FROM lifts
+                            WHERE hevy_workout_id IS NOT NULL AND hevy_assisted=1
+                        )
+                    """)
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_lifts_hevy_workout "
                 "ON lifts (user_id, hevy_workout_id) "
@@ -1904,8 +1925,8 @@ class Database:
                         INSERT INTO lifts
                         (guild_id, user_id, username, equipment, weight_kg,
                          bodyweight_add, message_id, channel_id, logged_at,
-                         raw, reps, hevy_workout_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         raw, reps, hevy_workout_id, hevy_assisted)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             guild_id, user_id, username,
@@ -1913,6 +1934,7 @@ class Database:
                             1 if lift.bodyweight_add else 0,
                             message_id, channel_id, ts, lift.raw,
                             getattr(lift, "reps", None), hevy_workout_id,
+                            int(bool(getattr(lift, "hevy_assisted", False))),
                         ),
                     )
                     inserted += 1
@@ -4935,11 +4957,11 @@ class Database:
         c.executemany("""
             INSERT INTO lifts
                 (guild_id, user_id, username, equipment, weight_kg, bodyweight_add,
-                 logged_at, raw, reps, hevy_workout_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 logged_at, raw, reps, hevy_workout_id, hevy_assisted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, ((guild_id, user_id, username, lift.equipment, lift.weight_kg,
                int(bool(lift.bodyweight_add)), ts, lift.raw, getattr(lift, "reps", None),
-               workout_id) for lift in lifts))
+               workout_id, int(bool(getattr(lift, "hevy_assisted", False)))) for lift in lifts))
 
     def hevy_import_lifts(
         self, user_id: int, workout_id: str, guild_id: int, username: str,
@@ -5049,7 +5071,7 @@ class Database:
         if not equips:
             return {}
         placeholders = ",".join("?" * len(equips))
-        source = "AND hevy_workout_id IS NOT NULL " if hevy_only else ""
+        source = "AND hevy_workout_id IS NOT NULL AND hevy_assisted=0 " if hevy_only else ""
         with self._conn() as c:
             rows = c.execute(
                 f"SELECT equipment, MAX(weight_kg) AS best FROM lifts "

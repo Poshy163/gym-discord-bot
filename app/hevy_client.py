@@ -20,8 +20,10 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from .aliases import canonicalize
@@ -930,8 +932,8 @@ def workout_to_lifts(
     before :func:`canonicalize` so an override always wins.
     """
     out: list[Lift] = []
-    for ex in workout.get("exercises") or []:
-        title = (ex.get("title") or "").strip()
+    for ex in _rows(workout.get("exercises")):
+        title = str(ex.get("title") or "").strip()
         if not title:
             continue
         tid = str(ex.get("exercise_template_id") or "")
@@ -942,8 +944,9 @@ def workout_to_lifts(
             if isinstance(template, dict) else ""
         )
         bodyweight_add = kind in BODYWEIGHT_ADDED_TYPES
-        for s in ex.get("sets") or []:
-            weight = _as_float(s.get("weight_kg"))
+        assisted, _, _ = _load_rules(ex, templates)
+        for s in _rows(ex.get("sets")):
+            weight = _set_number(s.get("weight_kg"))
             if weight is None or weight <= 0:
                 continue
             reps = _as_int(s.get("reps"))
@@ -951,6 +954,7 @@ def workout_to_lifts(
                 equipment=equipment,
                 weight_kg=weight,
                 bodyweight_add=bodyweight_add,
+                hevy_assisted=assisted,
                 reps=reps,
                 raw=f"hevy:{title}",
                 confident=True,
@@ -969,20 +973,122 @@ def _iso_dt(value: Any) -> datetime | None:
         return None
 
 
-def summarize_workout(workout: dict) -> dict:
-    """Full summary for the Discord feed embed.
+# Hevy Help Centre, article 44098622782487. Only these library movements
+# use the member's full bodyweight. Push-ups, bench dips, machine dips and
+# custom exercises must not gain a bodyweight term just because of their type.
+_FULL_BODYWEIGHT = frozenset({
+    "pullup", "chinup", "dip", "chestdip", "tricepsdip", "tricepdip",
+    "handstandpushup",
+})
 
-    Aggregates the whole workout: exercise/set counts (working vs warmup), total
-    reps, total volume (kg = Σ weight×reps), elapsed duration, the single
-    heaviest set, and a per-exercise breakdown (sets + top set + volume). All
-    fields are derived purely from the workout dict (no network) so this stays
-    unit-testable. ``set_count`` counts every logged set; ``working_set_count``
-    excludes warmups.
+
+def _load_rules(ex: dict, templates: dict | None) -> tuple[bool, bool, bool]:
+    """Return (assisted, uses bodyweight, custom) for API or saved exercises."""
+    template = (templates or {}).get(str(ex.get("exercise_template_id") or ""))
+    template = template if isinstance(template, dict) else {}
+    kind = str(template.get("type") or ex.get("kind") or ex.get("type") or "").strip().lower()
+    custom = template.get("is_custom") or ex.get("is_custom")
+    name = str(template.get("title") or ex.get("load_title") or ex.get("title") or "").casefold()
+    name = "".join(c for c in name if c.isalpha())
+    # Older imports may have only the title. Keep assistance out of tonnage
+    # and heaviest sets even when the template catalogue is unavailable.
+    assisted = kind in BODYWEIGHT_ASSISTED_TYPES or (
+        not kind and (name.startswith("assisted") or name.endswith("assisted")
+                      or name in {"pullupband", "chinupband"})
+    )
+    name = name.removeprefix("assisted").removeprefix("weighted")
+    name = name.removesuffix("assisted").removesuffix("weighted").removesuffix("band")
+    eligible = (
+        not custom and name.removesuffix("s") in _FULL_BODYWEIGHT
+        and (assisted or kind in BODYWEIGHT_ADDED_TYPES
+             or kind in {"", "reps_only", "bodyweight", "bodyweight_reps"})
+    )
+    return assisted, eligible, bool(custom)
+
+
+def _rows(value: Any) -> list[dict]:
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def _set_number(value: Any) -> float | None:
+    number = _as_float(value)
+    if isinstance(value, bool) or number is None or not 0 <= number <= 10**9:
+        return None
+    return number
+
+
+def _set_count(value: Any) -> int:
+    number = _set_number(value)
+    return int(number) if number is not None and number.is_integer() else 0
+
+
+def _set_weight(row: dict, assisted: bool) -> float | None:
+    # Reps-only sets have no added load. Unknown assistance, on the other
+    # hand, must not silently become an unassisted full-bodyweight set.
+    value = row.get("weight_kg")
+    return 0.0 if value is None and not assisted else _set_number(value)
+
+
+def _volume_kg(value: Decimal) -> int | float:
+    rounded = value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return int(rounded) if rounded == int(rounded) else float(rounded)
+
+
+# This is an explicit session total, never a body measurement. Bound the
+# integer part to nine digits and require exact groups of three after commas.
+_VOLUME_NOTE = re.compile(
+    r"Hevy volume:[ \t]*(0|[1-9][0-9]{0,8}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})"
+    r"(\.[0-9])?[ \t]*kg",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _volume_note(description: str | None) -> tuple[int | float | None, str | None]:
+    """Return the single declared total and the remaining feed text."""
+    if not description:
+        return None, description
+    lines = description.splitlines(keepends=True)
+    candidates = [
+        i for i, line in enumerate(lines) if line.strip().lower().startswith("hevy volume:")
+    ]
+    if len(candidates) != 1:
+        return None, description
+    index = candidates[0]
+    match = _VOLUME_NOTE.fullmatch(lines[index].strip())
+    if not match:
+        return None, description
+    total = Decimal(match[1].replace(",", "") + (match[2] or ""))
+    del lines[index]
+    return _volume_kg(total), "".join(lines).strip() or None
+
+
+def feed_description(description: str | None) -> str | None:
+    """Omit a recognized volume declaration from the Discord workout note."""
+    return _volume_note(description)[1]
+
+
+def summarize_workout(
+    workout: dict, templates: dict | None = None, *, bodyweight_kg: float | None = None,
+) -> dict:
+    """Shared summary for the feed and saved workout details.
+
+    The caller may provide the Hevy weight for this session. Only volume
+    incorporates it. No measurement or derived per-set load is returned.
+    All sets, including warmups, contribute to volume. Preserve the original
+    working weights for the feed and exclude assistance from heaviest sets.
     """
-    exercises = workout.get("exercises") or []
+    weight_at_session = _set_number(bodyweight_kg)
+    low, high = _MEASUREMENT_BOUNDS["weight_kg"]
+    bodyweight = Decimal(str(weight_at_session)) if (
+        weight_at_session is not None and low <= weight_at_session <= high
+    ) else Decimal(0)
+    description = str(workout.get("description") or "").strip() or None
+    declared, _ = _volume_note(description)
+    partial = False
+    exercises = _rows(workout.get("exercises"))
     set_count = working_sets = warmup_sets = total_reps = 0
     drop_sets = failure_sets = 0
-    volume = 0.0
+    volume = Decimal(0)
     distance_m = 0.0
     active_seconds = 0
     bodyweight_reps = 0
@@ -990,9 +1096,10 @@ def summarize_workout(workout: dict) -> dict:
     top: tuple[str, float, int] | None = None
     ex_summaries: list[dict] = []
     for ex in exercises:
-        title = (ex.get("title") or "").strip()
-        ex_sets = ex.get("sets") or []
-        ex_volume = 0.0
+        title = str(ex.get("title") or "").strip()
+        assisted, eligible, custom_exercise = _load_rules(ex, templates)
+        ex_sets = _rows(ex.get("sets"))
+        ex_volume = Decimal(0)
         ex_reps = 0
         ex_distance = 0.0
         ex_seconds = 0
@@ -1001,9 +1108,10 @@ def summarize_workout(workout: dict) -> dict:
         ex_top: tuple[float, int] | None = None
         ex_set_details: list[list[float | int]] = []
         for s in ex_sets:
-            weight = _as_float(s.get("weight_kg")) or 0.0
-            reps = _as_int(s.get("reps")) or 0
-            set_type = (s.get("type") or "normal").strip().lower()
+            logged = _set_weight(s, assisted)
+            weight = logged or 0.0
+            reps = _set_count(s.get("reps"))
+            set_type = str(s.get("type") or "normal").strip().lower()
             if weight > 0 and set_type != "warmup":
                 # Working sets only: the breakdown line answers "what did the
                 # working weight look like", and warmups already have their own
@@ -1022,42 +1130,54 @@ def summarize_workout(workout: dict) -> dict:
             ex_reps += reps
             if weight <= 0:
                 bodyweight_reps += reps
-            volume += weight * reps
-            ex_volume += weight * reps
-            metres = _as_float(s.get("distance_meters")) or 0.0
+            if reps and (
+                (eligible and (not bodyweight or logged is None))
+                or (assisted and not custom_exercise and not eligible)
+            ):
+                partial = True
+            if logged is not None:
+                load = Decimal(str(logged))
+                if assisted:
+                    load = max(0, bodyweight - load) if eligible else 0
+                elif eligible:
+                    load += bodyweight
+                ex_volume += load * reps
+            metres = _set_number(s.get("distance_meters")) or 0.0
             if metres > 0:
                 distance_m += metres
                 ex_distance += metres
-            seconds = _as_int(s.get("duration_seconds")) or 0
+            seconds = _set_count(s.get("duration_seconds"))
             if seconds > 0:
                 active_seconds += seconds
                 ex_seconds += seconds
-            custom = _as_float(s.get("custom_metric")) or 0.0
+            custom = _set_number(s.get("custom_metric")) or 0.0
             if custom > 0:
                 ex_custom += custom
-            rpe = _as_float(s.get("rpe"))
+            rpe = _set_number(s.get("rpe"))
             if rpe is not None:
                 if best_rpe is None or rpe > best_rpe:
                     best_rpe = rpe
                 if ex_rpe is None or rpe > ex_rpe:
                     ex_rpe = rpe
-            if weight > 0 and (top is None or weight > top[1]):
+            if not assisted and weight > 0 and (top is None or weight > top[1]):
                 top = (title, weight, reps)
-            if weight > 0 and (ex_top is None or weight > ex_top[0]):
+            if not assisted and weight > 0 and (ex_top is None or weight > ex_top[0]):
                 ex_top = (weight, reps)
+        volume += ex_volume
         ex_summaries.append({
             "title": title or "Exercise",
+            "assisted": assisted,
             "sets": len(ex_sets),
             "reps": ex_reps,
             "best_weight_kg": ex_top[0] if ex_top else None,
             "best_reps": ex_top[1] if ex_top else None,
             "set_details": ex_set_details,
-            "volume_kg": round(ex_volume),
+            "volume_kg": _volume_kg(ex_volume),
             "template_id": str(ex.get("exercise_template_id") or "") or None,
-            "notes": (ex.get("notes") or "").strip() or None,
+            "notes": str(ex.get("notes") or "").strip() or None,
             # Normally absent from a workout payload — read anyway so that if
             # Hevy ever does report it, the real number beats the routine's plan.
-            "rest_seconds": _rest_seconds(ex),
+            "rest_seconds": _rest_seconds({**ex, "sets": ex_sets}),
             "rpe": ex_rpe,
             "distance_m": round(ex_distance) if ex_distance else None,
             "duration_seconds": ex_seconds or None,
@@ -1075,12 +1195,14 @@ def summarize_workout(workout: dict) -> dict:
     end = _iso_dt(workout.get("end_time"))
     duration_seconds = (
         int((end - start).total_seconds())
-        if start and end and end > start else None
+        if start and end and bool(start.tzinfo) == bool(end.tzinfo) and end > start
+        else _set_count(workout.get("duration_s")) or None
     )
+    total_kg = declared if declared is not None else _volume_kg(volume)
     return {
         "id": str(workout.get("id") or ""),
-        "title": (workout.get("title") or "Workout").strip() or "Workout",
-        "description": (workout.get("description") or "").strip() or None,
+        "title": str(workout.get("title") or "Workout").strip() or "Workout",
+        "description": description,
         "routine_id": str(workout.get("routine_id") or "") or None,
         "exercise_count": len(exercises),
         "set_count": set_count,
@@ -1090,14 +1212,14 @@ def summarize_workout(workout: dict) -> dict:
         "failure_set_count": failure_sets,
         "total_reps": total_reps,
         "bodyweight_reps": bodyweight_reps,
-        "volume_kg": round(volume),
+        "volume_kg": total_kg,
+        "volume_source": "note" if declared is not None else "partial" if partial else "sets",
         "distance_m": round(distance_m) if distance_m else None,
         "active_seconds": active_seconds or None,
         "best_rpe": best_rpe,
         "duration_seconds": duration_seconds,
-        # False for a pure calisthenics/cardio session: nothing in it becomes a
-        # lift, so the feed has to describe it from these totals alone.
-        "has_lifts": volume > 0,
+        # The feed omits the volume field for sessions with no known load.
+        "has_lifts": total_kg > 0,
         "top": (
             {"title": top[0], "weight_kg": top[1], "reps": top[2]}
             if top else None

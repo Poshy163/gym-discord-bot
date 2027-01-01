@@ -54,7 +54,7 @@ def test_cache_only_stores_totals_and_replaces_them_without_touching_imports(db)
     }
     with db._read_snapshot() as conn:
         assert set(conn.execute("SELECT * FROM hevy_workout_stats").fetchone().keys()) == {
-            "user_id", "workout_id", *stored,
+            "user_id", "workout_id", "volume_partial", *stored,
         }
     writes = db._connection.total_changes
     assert not hevy_stats.record(db, OWNER, "w", summary)
@@ -79,6 +79,16 @@ def test_other_member_needs_exact_successful_workout_post_and_no_later_edits(db)
     db.hevy_record_shape(MEMBER, "w", None, "Private edit", None, (WHEN + timedelta(seconds=1)).isoformat())
     assert not hevy_stats.record(db, MEMBER, "w", {"set_count": 5})
     assert _read(db, MEMBER) is None
+
+
+def test_shared_subtotals_keep_their_qualification_without_saving_measurements(db):
+    db.hevy_record_post(MEMBER, kind="workout", status="sent", workout_id="w", at=WHEN)
+    summary = {"set_count": 2, "volume_kg": 30.5, "volume_source": "partial"}
+    assert hevy_stats.record(db, MEMBER, "w", summary)
+    assert _read(db, MEMBER)["volume_source"] == "partial"
+    assert _read(db, MEMBER)["volume_kg"] == 30.5
+    assert hevy_stats.record(db, MEMBER, "w", dict(summary, volume_source="note"))
+    assert "volume_source" not in _read(db, MEMBER)
 
 
 def test_only_matching_active_imports_and_cascade_on_unlink(db):

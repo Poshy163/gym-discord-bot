@@ -89,6 +89,31 @@ shows any saved lifts and labels the limited history. Older sets without
 workout IDs appear only when a single workout matches the timestamp.
 Deleting a workout through Hevy sync removes its saved breakdown.
 
+## Workout volume
+
+For [supported assisted exercises](https://help.hevyapp.com/hc/en-us/articles/34380762441111-Assisted-Bodyweight-Exercises-How-it-Calculates-Volume-and-PRs),
+Hevy subtracts the assistance from the bodyweight saved in Hevy, then
+multiplies by reps. A higher assistance setting cannot earn a weight PR.
+The journal keeps the original setting in the exercise table and lift history.
+
+Hevy's workout API supplies sets but omits the displayed total and the
+bodyweight used. The journal adds the external loads across all sets,
+including warm-ups, and rounds the result to one decimal place. When a
+[bodyweight contribution](https://help.hevyapp.com/hc/en-us/articles/44098622782487-Bodyweight-Exercises-in-Hevy-Bodyweight-vs-Assisted-vs-Weighted)
+is missing, **External load** shows the subtotal. Neither the dashboard nor
+the Discord feed looks up a weigh-in to fill the gap.
+
+- For an exact total on a new Discord card, put the total on its own line in
+  the Hevy **workout description** before the first sync, for example
+  `Hevy volume: 1,234.5 kg`. Use kg and at most one decimal place. The bridge
+  skips ambiguous declarations and leaves other notes alone. It omits the
+  muscle breakdown when it cannot apportion the total across exercises.
+- To correct an imported workout privately, open it in **Training**, choose
+  **Correct volume in this dashboard**, and save the total from Hevy.
+  The Hevy overview uses the same number. **Reset** restores the automatic
+  value. Repeat polls preserve a correction until a new Hevy workout version
+  replaces it. The correction stays local and never changes Discord or Hevy.
+
 ## Commands
 
 | Command | What it does |

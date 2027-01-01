@@ -28,6 +28,13 @@ dialog.hevy-workout {
 .hw-stats div+div {border-left:1px solid color-mix(in srgb,var(--accent) 23%,transparent)}
 .hw-stats dt {font-size:.83rem;color:var(--accent);font-weight:500}
 .hw-stats dd {font-size:1.25rem;line-height:1.3;letter-spacing:-.02em;margin:4px 0 0;font-weight:600}
+.hw-volume summary {color:var(--accent);font-size:.9rem}
+.hw-volume form {background:var(--card);border-radius:12px;padding:13px;gap:10px}
+.hw-volume form>div {display:flex;flex-wrap:wrap;align-items:end;gap:8px}
+.hw-volume label {flex:1 1 145px}
+.hw-volume button {min-height:44px}
+.hw-volume [role=alert]:empty {display:none}
+.hw-message:not(:empty) {color:var(--accent);font-size:.87rem;padding:8px var(--pad);background:var(--wash)}
 .hw-phone {display:flex;flex-wrap:wrap;gap:2px 13px;color:var(--muted);font-size:.87rem}
 .hw-phone b {color:var(--blue)}
 .hw-exercise {border:1px solid var(--line);border-radius:14px;background:var(--card);padding:16px var(--pad) 9px}
@@ -49,6 +56,8 @@ dialog.hevy-workout {
     .hw-stats {grid-template-columns:1fr 1.2fr;row-gap:14px;padding:12px 2px}
     .hw-stats div:nth-child(3) {border-left:0}
     .hw-stats dd {font-size:1.14rem;margin-top:1px}
+    .hw-volume label {flex-basis:100%}
+    .hw-volume button {flex:1}
     .hw-exercise {padding:12px 12px 6px}
     .hw-exercise :is(th,td) {padding-inline:4px}
     .hw-exercise tbody th span {display:block;margin-left:0}

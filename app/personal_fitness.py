@@ -92,7 +92,7 @@ def summary(db: Database, user_id: int, tz: tzinfo) -> dict:
     with db._conn() as conn:
         lifts = [dict(r) for r in conn.execute(
             f"""SELECT id, equipment, weight_kg, reps, bodyweight_add AS bw,
-                       logged_at, {_HEVY} AS hevy FROM lifts
+                       logged_at, {_HEVY} AS hevy, hevy_assisted AS assisted FROM lifts
                 WHERE user_id = ? ORDER BY logged_at DESC, id DESC""", (user_id,),
         )]
         sessions = _sessions(conn, user_id)
@@ -103,6 +103,8 @@ def summary(db: Database, user_id: int, tz: tzinfo) -> dict:
     # Added weight and absolute load have different units for goal comparisons.
     bests = {}
     for lift in lifts:
+        if lift["assisted"]:
+            continue  # Higher assistance is not a heavier lift.
         key = (lift["equipment"], lift["bw"])
         if key not in bests or bests[key]["best"] <= lift["weight_kg"]:
             bests[key] = {

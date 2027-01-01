@@ -200,6 +200,75 @@ def test_workout_details_are_private_local_and_stable_after_new_imports(db):
     asyncio.run(run())
 
 
+def test_confirmed_hevy_total_is_private_versioned_and_survives_repeat_polls(db):
+    db.meta_set(personal.OWNER, str(OWNER))
+    for uid in (OWNER, OTHER):
+        db.hevy_link(uid, 1, "test")
+        db.hevy_mark_workout(uid, "workout")
+        db.hevy_record_shape(uid, "workout", None, "Training", STAMP.isoformat(), STAMP.isoformat())
+    session = {
+        "id": "workout", "updated_at": STAMP.isoformat(),
+        "exercises": [
+            {"title": "Chin Up", "exercise_template_id": "A", "sets": [{"weight_kg": 23, "reps": 6}]},
+            {"title": "Press", "sets": [{"weight_kg": 10.5, "reps": 5}]},
+        ],
+    }
+    templates = {"A": {"type": "bodyweight_assisted"}}
+
+    def poll():
+        assert hevy_details.record(db, OWNER, "workout", session,
+                                   hevy_client.summarize_workout(session, templates), templates)
+
+    poll()
+    base = "/api/hevy/workouts/"
+    own = base + personal.summary(db, OWNER, TZ)["hevy"]["workouts"][0]["detail_key"]
+    other = base + personal.summary(db, OTHER, TZ)["hevy"]["workouts"][0]["detail_key"]
+    url = own + "/volume"
+
+    async def run():
+        async with _client(db, login=False) as client:
+            assert (await client.post(url, json={})).status == 401
+        async with _client(db) as client:
+            async def check(value, source):
+                full = await (await client.get(own)).json()
+                overview = await (await client.get("/api/hevy/overview")).json()
+                row, = (r for r in overview["imports"] if r["user_id"] == str(OWNER))
+                for obj in (full, row["stats"]):
+                    assert obj["volume_kg"] == value and obj["volume_source"] == source
+                assert not overview["posts"] and "volume_version" not in str(overview)
+                return full["volume_version"]
+
+            version = await check(52.5, "partial")
+            payload = {"volume_version": version, "volume_kg": 386.7}
+            async with TestClient(TestServer(client.app[webui.PHONE_RECEIVER])) as receiver:
+                assert (await receiver.post(url, json=payload)).status == 404
+            assert (await client.post(other + "/volume", json=payload)).status == 404
+            for bad in [True, -1, 1e10, 1.23, "1", [], {}, float("nan")]:
+                assert (await client.post(url, json=dict(payload, volume_kg=bad))).status == 400
+            assert (await client.post(url, json={"volume_version": version})).status == 400
+            saved = await client.post(url, json=payload)
+            assert saved.status == 200 and saved.headers["Cache-Control"] == "no-store"
+            assert (await saved.json())["volume_kg"] == 386.7
+            poll()
+            current = await check(386.7, "manual")
+            assert current != version
+            assert (await client.post(url, json=payload)).status == 400
+            assert (await client.post(url, json={"volume_version": current, "volume_kg": None})).status == 200
+            version = await check(52.5, "partial")
+            assert (await client.post(url, json={"volume_version": version, "volume_kg": 0})).status == 200
+            stale = await check(0, "manual")
+            session["updated_at"] = (STAMP + timedelta(hours=1)).isoformat()
+            session["description"] = "Hevy volume: 380.2 kg"
+            db.hevy_record_shape(OWNER, "workout", None, "Training", STAMP.isoformat(), session["updated_at"])
+            poll()
+            await check(380.2, "note")
+            assert (await client.post(url, json=dict(payload, volume_version=stale))).status == 400
+            db.hevy_retract_workout(OWNER, "workout")
+            assert (await client.post(url, json=payload)).status == 404
+
+    asyncio.run(run())
+
+
 def test_detail_fallback_keeps_order_and_never_mixes_users_manual_sets_or_ambiguous_times(db):
     db.meta_set(personal.OWNER, str(OWNER))
     for wid in ("old", "second"):

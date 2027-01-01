@@ -333,11 +333,11 @@ function training(view, data) {
         <section class="panel stack" id="apple-workouts"></section>
         <div class="grid">
             <section class="panel stack">
-                <div class="row"><h2>Personal bests</h2><span class="tag">${stats.exercises} exercises</span></div>
+                <div class="row"><h2>Personal bests</h2><span class="tag">${new Set(bests.map(b => b.equipment)).size} exercises</span></div>
                 ${bests.length ? `<select aria-label="Exercise" data-best>
                     ${bests.map((b, i) => `<option value="${i}">${title(b.equipment)}${b.bw ? ' (BW +)' : ''}</option>`).join('')}
                     </select><div data-result class="stack" aria-live="polite"></div>` :
-                    '<p class="muted">Log your first lift to start tracking personal bests.</p>'}
+                    '<p class="muted">Log an unassisted lift to track weight records.</p>'}
             </section>
             <section class="panel stack">
                 <div class="row"><h2>Lift goals</h2>${button('goal', 'Set goal', 'target')}</div>
@@ -350,7 +350,7 @@ function training(view, data) {
         <section class="panel stack">
             <div class="row"><h2>Lift history</h2>
                 <select aria-label="Filter lift history" data-filter><option value="">All exercises</option>
-                    ${[...new Set(bests.map(r => r.equipment))].map(name =>
+                    ${[...new Set(lifts.map(r => r.equipment))].sort().map(name =>
                         `<option value="${esc(name)}">${title(name)}</option>`).join('')}
                 </select>
             </div>
@@ -368,10 +368,11 @@ function training(view, data) {
 
     const best = view.querySelector('[data-best]');
     if (best) {
-        best.value = String(bests.findIndex(b => b.equipment === lifts[0].equipment && b.bw === lifts[0].bw));
+        const latest = lifts.find(l => !l.assisted);
+        best.value = String(Math.max(0, bests.findIndex(b => b.equipment === latest?.equipment && b.bw === latest?.bw)));
         best.onchange = () => {
             const record = bests[best.value];
-            const history = lifts.filter(l => l.equipment === record.equipment && l.bw === record.bw);
+            const history = lifts.filter(l => !l.assisted && l.equipment === record.equipment && l.bw === record.bw);
             view.querySelector('[data-result]').innerHTML = `
                 <div><div class="stat">${weight(record.best, record.bw)}</div>
                 <span class="muted">Set on ${esc(date(record.set_on))}</span></div>
@@ -384,9 +385,10 @@ function training(view, data) {
     const filter = view.querySelector('[data-filter]');
     filter.onchange = () => {
         const entries = filter.value ? lifts.filter(l => l.equipment === filter.value) : lifts;
-        table(view.querySelector('[data-lifts]'), ['Exercise', 'Load', ''], entries,
+        table(view.querySelector('[data-lifts]'), ['Exercise', 'Weight', ''], entries,
             row => [`${title(row.equipment)}<small>${esc(dateTime(row.logged_at))}</small>`,
-                    weight(row.weight_kg, row.bw) + (row.reps ? `<small>${esc(row.reps)} reps</small>` : ''),
+                    weight(row.weight_kg, row.bw) + (row.assisted ? ' assistance' : '') +
+                        (row.reps ? `<small>${esc(row.reps)} reps</small>` : ''),
                     row.hevy ? '<span class="tag">Hevy</span>' :
                         controls('lift', row.id, row.equipment)], 'No lifts logged.');
     };

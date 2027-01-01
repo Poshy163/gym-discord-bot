@@ -85,11 +85,13 @@ def _project(workout, summary, templates):
             return None  # Never save a partial session as complete.
         count += len(sets)
         template = (templates or {}).get(stats["template_id"]) or {}
-        kind = _text(template.get("type"), 64)
+        kind = _text(template.get("type") or ex.get("kind") or ex.get("type"), 64)
         superset = stats["superset_id"]
         out.append({
             "title": _text(stats["title"], 256) or "Exercise",
-            "kind": kind.lower() if kind else None,
+            "kind": kind.lower() if kind else ("bodyweight_assisted" if stats.get("assisted") else None),
+            "is_custom": bool(template.get("is_custom") or ex.get("is_custom")),
+            "load_title": _text(template.get("title"), 256),
             "notes": _text(stats["notes"], 4096),
             "rest_seconds": _number(stats["rest_seconds"], integer=True),
             "superset_id": (_number(superset, integer=True) if type(superset) is int
@@ -97,10 +99,10 @@ def _project(workout, summary, templates):
             "sets": [_set(row) for row in sets],
         })
     duration = _number(summary.get("duration_seconds"), integer=True)
-    payload = json.dumps({
+    payload = {
         "duration_s": duration, "description": _text(summary.get("description"), 8192),
         "exercises": out,
-    }, allow_nan=False, separators=(",", ":"))
+    }
     return payload, duration, count
 
 
@@ -121,12 +123,22 @@ def record(db, uid, wid, workout, summary, templates=None, *, stamp=None):
             projected = _project(workout, summary, templates)
             if projected is None:
                 return False
-            payload, duration, count = projected
+            data, duration, count = projected
             if count < (row["lifts_linked"] or 0):
                 return False  # An abbreviated listing cannot replace the full workout.
             if row["payload"] and (count < row["set_count"] or not templates):
                 # A transient template lookup failure must not erase load types.
                 return True
+            # A normal poll may enrich a template. Keep a local confirmation
+            # for this version only. INVALIDATE discards it on edits/deletions.
+            if row["payload"]:
+                try:
+                    confirmed = json.loads(row["payload"]).get("confirmed_volume_kg")
+                except (ValueError, AttributeError, RecursionError):
+                    confirmed = None
+                if _number(confirmed) is not None:
+                    data["confirmed_volume_kg"] = confirmed
+            payload = json.dumps(data, allow_nan=False, separators=(",", ":"))
             if payload != row["payload"]:
                 conn.execute("""
                     INSERT OR REPLACE INTO hevy_workout_details

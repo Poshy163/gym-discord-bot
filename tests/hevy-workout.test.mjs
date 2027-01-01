@@ -17,19 +17,32 @@ const workout = {
 
 test('shows every set in order, notes, supersets and separate iPhone measurements', () => {
     configure('Australia/Adelaide');
-    const markup = hevyWorkoutMarkup(workout, {started_at:'2026-03-20T13:55:19Z', duration_s:1800,
+    const markup = hevyWorkoutMarkup({...workout, volume_kg:1852.5}, {started_at:'2026-03-20T13:55:19Z', duration_s:1800,
         active_kcal:184.3, avg_heart_rate:102, max_heart_rate:152});
     assert.match(markup, /Hevy.*21 Mar 2026.*:25:15.*29m 50s/);
     assert.match(markup, /iPhone.*:25:19.*30m.*184.3 kcal.*102 bpm average.*152 bpm max/);
     assert.match(markup, /Sets<\/dt><dd>6/);
     assert.match(markup, /Reps<\/dt><dd>56/);
-    assert.match(markup, /Volume<\/dt><dd>1,425 kg/);
-    assert.match(markup, /Volume excludes assistance/);
+    assert.match(markup, /Volume<\/dt><dd>1,852.5 kg/);
+    assert.doesNotMatch(markup, /Volume excludes assistance/);
     assert.match(markup, /Warm-up.*22.5 kg.*50 kg.*8.5.*Failure.*50 kg.*Drop set.*35 kg/s);
     assert.match(markup, /Dips.*Added weight.*5 kg.*Chins.*Assistance.*15 kg/s);
     assert.equal(markup.match(/Superset 1/g).length, 2);
     assert.doesNotMatch(markup, /Superset 2|<img|<press>|<day>/);
     assert.match(markup, /&lt;day&gt; &amp; more.*Bench &lt;press&gt;.*Rest 1m 5s.*&lt;img src=x&gt;\n&quot;slow&quot;/s);
+});
+
+test('shows server volume including zero, never reconstructs it from incomplete or assisted sets', () => {
+    for (const [volume_kg, expected] of [[0, '0 kg'], [1360, '1,360 kg'], [1360.26, '1,360.3 kg'],
+        [null, '—'], [undefined, '—'], [NaN, '—'], ['<b>5</b>', '—']]) {
+        const markup = hevyWorkoutMarkup({...workout, volume_kg});
+        assert.ok(markup.includes(`Volume</dt><dd>${expected}</dd>`));
+        assert.doesNotMatch(markup, /1,425 kg|1,575 kg|<b>5<\/b>/);
+    }
+    for (const source of ['linked', 'legacy']) {
+        const markup = hevyWorkoutMarkup({...workout, source, volume_kg:null});
+        assert.match(markup, /Volume<\/dt><dd>—<\/dd>/);
+    }
 });
 
 test('preserves recorded zeroes and displays timed, distance and custom sets without inferring weights', () => {
@@ -57,6 +70,81 @@ test('limited history names the source and explains missing details', () => {
         assert.match(markup, source === 'hevy' ? /No exercises/ : /No set details/);
         assert.doesNotMatch(markup, /hw-stats|<table/);
     }
+});
+
+test('only complete versioned sessions offer local corrections and identify the volume source', () => {
+    const editable = {...workout, volume_kg:825.3, volume_version:'PRIVATE_VERSION'};
+    const partial = hevyWorkoutMarkup({...editable, volume_source:'partial'});
+    assert.match(partial, /External load<\/dt><dd>825.3 kg/);
+    assert.match(partial, /omits the bodyweight/);
+    assert.match(partial, /<details.*Correct volume in this dashboard.*Discord posts stay unchanged/s);
+    assert.match(partial, /Total volume \(kg\).*min="0" max="999999999.9" step="0.1".*required.*value=""/s);
+    assert.doesNotMatch(partial, /PRIVATE_VERSION|data-reset/);
+    const manual = hevyWorkoutMarkup({...editable, volume_source:'manual'});
+    assert.match(manual, /Volume corrected in this dashboard.*value="825.3".*data-reset>Reset/s);
+    assert.match(hevyWorkoutMarkup({...editable, volume_source:'note'}), /Hevy workout note/);
+    for (const candidate of [workout, {...editable, volume_version:''}, {...editable, source:'linked'},
+        {...editable, source:'legacy'}, {...editable, source:'missing'}]) {
+        assert.doesNotMatch(hevyWorkoutMarkup(candidate), /<form|<input/);
+    }
+});
+
+test('saves zero, guards repeat submissions, resets with the latest version and handles stale data', async t => {
+    const pending = [];
+    t.mock.method(globalThis, 'fetch', () => new Promise(resolve => pending.push(resolve)));
+    const original = globalThis.document;
+    t.after(() => { if (original) globalThis.document = original; else delete globalThis.document; });
+    const input = {valueAsNumber:0, focus:t.mock.fn()}, error = {}, reset = {}, status = {}, panel = {};
+    const form = {
+        elements:[input, reset], valid:true, reportValidity(){ return this.valid; },
+        querySelector:key => ({input, '[data-reset]':reset, '[role=alert]':error})[key],
+    };
+    const modal = {
+        setAttribute(){}, showModal(){ this.open = true; },
+        querySelector:key => ({button:{}, h2:{}, '.hw-body':panel, '.hw-message':status,
+            '.hw-volume form':form, '.hw-volume summary':{focus(){}}})[key],
+    };
+    globalThis.document = {body:{append(){}}, createElement:() => modal};
+    const open = showHevyWorkout(workout);
+    const partial = {...workout, volume_source:'partial', volume_kg:10, volume_version:'abc'};
+    pending.shift()(Response.json(partial));
+    await open;
+    const submit = () => form.onsubmit({preventDefault(){}});
+    form.valid = false;
+    submit();
+    assert.equal(pending.length, 0);
+    form.valid = true;
+    const saving = submit();
+    submit();
+    assert.equal(pending.length, 1);
+    const [url, options] = fetch.mock.calls[1].arguments;
+    assert.equal(url, '/api/hevy/workouts/opaque%2Fkey/volume');
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(JSON.parse(options.body), {volume_kg:0, volume_version:'abc'});
+    // A successful save replaces the form and all of its controls.
+    input.disabled = reset.disabled = false;
+    pending.shift()(Response.json({...workout, volume_source:'manual', volume_kg:0, volume_version:'def'}));
+    await saving;
+    assert.match(status.textContent, /saved in this dashboard/);
+    assert.match(panel.innerHTML, /Volume<\/dt><dd>0 kg/);
+    const resetting = reset.onclick();
+    assert.deepEqual(JSON.parse(fetch.mock.calls[2].arguments[1].body), {volume_kg:null, volume_version:'def'});
+    input.disabled = reset.disabled = false;
+    pending.shift()(Response.json(partial));
+    await resetting;
+    assert.match(status.textContent, /reset in this dashboard/);
+    assert.match(panel.innerHTML, /External load/);
+    const stale = submit();
+    pending.shift()(Response.json({error:'PRIVATE'}, {status:409}));
+    await stale;
+    assert.match(error.textContent, /Reopen this workout/);
+    assert.doesNotMatch(error.textContent, /PRIVATE/);
+    assert.equal(input.disabled, false);
+    const closing = submit();
+    modal.open = false;
+    pending.shift()(Response.json({...workout, volume_kg:8}));
+    await closing;
+    assert.match(panel.innerHTML, /External load/);
 });
 
 test('requests one workout at a time and ignores results after close, including a later error', async t => {

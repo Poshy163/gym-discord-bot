@@ -101,6 +101,59 @@ def test_private_lifts_never_contribute_to_hevy_records_or_corrections(events_en
     assert db.bests_for_equipment(7, ["bench press"]) == {"bench press": 113.5}
 
 
+def test_assisted_import_and_future_feed_keep_the_machine_setting_out_of_records(events_env):
+    templates = {"a": {"type": "bodyweight_assisted", "primary_muscle_group": "lats"},
+                 "p": {"type": "weight_reps", "primary_muscle_group": "chest"}}
+    session = {"id": "w1", "title": "Upper", "start_time": "2026-08-19T10:00:00Z",
+               "exercises": [
+                   {"title": "Pull Up", "exercise_template_id": "a",
+                    "sets": [{"weight_kg": 50, "reps": 5}]},
+                   {"title": "Press", "exercise_template_id": "p",
+                    "sets": [{"weight_kg": 20.5, "reps": 5}]},
+               ]}
+    result = bot_mod._hevy_import_workout(7, 42, "User", session, templates)
+    assisted, press = result["lifts"]
+    assert assisted.hevy_assisted and assisted.weight_kg == 50
+    assert set(result["prs"]) == {press.equipment}
+    assert not events_env.db.bests_for_equipment(7, [assisted.equipment], hevy_only=True)
+    card = bot_mod._hevy_workout_embed("User", result["summary"], result["prs"], templates)
+    assert "**102.5 kg** external load only" in card.description
+    fields = {f.name: f.value for f in card.fields}
+    assert "Assistance" in fields["Exercises"] and "50kg" in fields["Exercises"]
+    assert "Press" in fields["🏆 Top set"] and "Pull Up" not in fields["🏆 Top set"]
+    assert "Muscle split" not in fields
+    assert bot_mod._hevy_import_workout(7, 42, "User", session, templates) is None
+    session.update(id="w2", description="Heavy day\nHevy volume: 1,234.5 kg")
+    result = bot_mod._hevy_import_workout(7, 42, "User", session, templates)
+    card = bot_mod._hevy_workout_embed("User", result["summary"], result["prs"], templates)
+    assert "**1,234.5 kg** volume" in card.description
+    assert "Heavy day" in str(card.to_dict()) and "Hevy volume:" not in str(card.to_dict())
+    assert "Muscle split" not in str(card.to_dict())
+    _, notice = _run(bot_mod._hevy_apply_event(
+        events_env.row(), {"kind": "deleted", "workout_id": "w1"}, templates, "User",
+    ))
+    assert not notice.fields
+
+
+def test_hevy_catalogue_is_scoped_to_the_link_for_assistance(events_env, monkeypatch):
+    db = events_env.db
+    db.hevy_link(8, 42, "enc2")
+    calls = []
+
+    def fetch(key):
+        calls.append(key)
+        return [{"id": "t", "title": "Exercise", "is_custom": True,
+                 "type": "bodyweight_assisted" if key == "one" else "weight_reps"}]
+
+    monkeypatch.setattr(hevy_client, "fetch_exercise_templates", fetch)
+    monkeypatch.setattr(bot_mod, "_HEVY_TEMPLATES", {})
+    for uid, key, kind in [(7, "one", "bodyweight_assisted"), (8, "two", "weight_reps"),
+                           (7, "one", "bodyweight_assisted")]:
+        items = _run(bot_mod._hevy_templates(uid, key, db.hevy_get(uid)["linked_at"]))
+        assert items["t"]["type"] == kind
+    assert calls == ["one", "two"]
+
+
 def test_lift_free_workout_still_builds_a_feed_embed():
     """The regression this fixes: a calisthenics session produced no lifts, was
     marked imported, and was then skipped for the feed — so it vanished."""

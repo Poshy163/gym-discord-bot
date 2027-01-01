@@ -62,6 +62,37 @@ def test_bodyweight_relative_goals_exclude_absolute_load(db):
     assert view(db)["goals"][0]["current_best"] == 10
 
 
+def test_old_assisted_rows_keep_history_and_cannot_set_weight_records(tmp_path):
+    from app import hevy_stats
+
+    path = tmp_path / "old.db"
+    old = Database(path)
+    try:
+        old.meta_set("personal_owner_v1", str(OWNER))
+        old.hevy_link(OWNER, 1, "enc")
+        for wid, name, kg in (("a", "Pull Up (Assisted)", 45), ("b", "Pull Up (Weighted)", 12)):
+            lift = Lift("pull ups", kg, raw="hevy:" + name, reps=5, bodyweight_add=wid == "b")
+            assert old.hevy_import_lifts(OWNER, wid, 1, "owner", [lift], None)
+            assert hevy_stats.record(old, OWNER, wid, {"volume_kg": kg * 5, "set_count": 1})
+        with old._conn() as conn:
+            conn.execute("ALTER TABLE lifts DROP COLUMN hevy_assisted")
+            conn.execute("ALTER TABLE hevy_workout_stats DROP COLUMN volume_partial")
+    finally:
+        old.close()
+    for _ in range(2):
+        current = Database(path)
+        try:
+            data = view(current)
+            assert [(r["weight_kg"], r["assisted"]) for r in data["lifts"]] == [(12, 0), (45, 1)]
+            assert [r["best"] for r in data["bests"]] == [12]
+            assert current.bests_for_equipment(OWNER, ["pull ups"], hevy_only=True) == {"pull ups": 12}
+            with current._read_snapshot() as conn:
+                assert hevy_stats.read(conn, OWNER, "a")["volume_kg"] is None
+                assert hevy_stats.read(conn, OWNER, "b")["volume_kg"] == 60
+        finally:
+            current.close()
+
+
 def test_imported_hevy_rows_are_visible_but_protected(db):
     db.add_lifts(42, OWNER, "Old name", [Lift("squat", 75)],
                  hevy_workout_id="workout-key")

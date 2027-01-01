@@ -86,13 +86,13 @@ test('legacy imports imply no Discord delivery and disabled bridge overrides wor
 
 test('optional workout stats preserve recorded zeros and omit unavailable fields', async t => {
   const stats = {exercise_count:4, set_count:16, warmup_set_count:2, total_reps:125,
-    duration_seconds:3750, volume_kg:5421, best_rpe:8.5, distance_m:1250, notes:'SECRET'};
+    duration_seconds:3750, volume_kg:5421.26, best_rpe:8.5, distance_m:1250, notes:'SECRET'};
   const {lists} = await dashboard(t, {...snapshot, imports:[
     {...snapshot.imports[0], stats},
     {...snapshot.imports[1], stats:{set_count:1, total_reps:0, volume_kg:0, duration_seconds:null}},
     {user_id:bob, title:'Imported workout', stats:null}
   ]});
-  for (const label of ['4 exercises', '16 sets (2 warm-ups)', '125 reps', '1h 2m 30s', '5,421 kg volume',
+  for (const label of ['4 exercises', '16 sets (2 warm-ups)', '125 reps', '1h 2m 30s', '5,421.3 kg volume',
     'Peak RPE 8.5', '1.25 km', '1 set', '0 reps', '0 kg volume', 'Imported workout']) {
     assert.ok(lists.innerHTML.includes(label), label);
   }
@@ -112,4 +112,14 @@ test('only known Discord destinations are linked, and errors preserve the latest
   assert.equal(button.disabled, false);
   assert.match(status.textContent, /previous snapshot/);
   assert.doesNotMatch(status.textContent, /SECRET/);
+});
+
+test('an incomplete total is labelled external load, even at zero', async t => {
+  const {lists} = await dashboard(t, {...snapshot, imports:[
+    {...snapshot.imports[0], stats:{volume_kg:0, volume_source:'partial'}},
+    {...snapshot.imports[1], stats:{volume_kg:1234.5, volume_source:'manual'}},
+  ]});
+  assert.match(lists.innerHTML, /0 kg external load/);
+  assert.match(lists.innerHTML, /1,234.5 kg volume/);
+  assert.doesNotMatch(lists.innerHTML, /0 kg volume/);
 });

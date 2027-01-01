@@ -15025,6 +15025,7 @@ async def hevy_link_cmd(
             interaction.user.id, gid, hevy_client.encrypt_key(api_key),
         )
         _HEVY_ROUTINES.pop(interaction.user.id, None)
+        _HEVY_TEMPLATES.pop(interaction.user.id, None)
     except hevy_client.HevyUnavailable:
         await interaction.followup.send("⚠️ Couldn't store the key securely.", ephemeral=True)
         return
@@ -15050,6 +15051,7 @@ async def hevy_link_cmd(
 async def hevy_unlink_cmd(interaction: discord.Interaction) -> None:
     removed = db.hevy_unlink(interaction.user.id)
     _HEVY_ROUTINES.pop(interaction.user.id, None)
+    _HEVY_TEMPLATES.pop(interaction.user.id, None)
     await interaction.response.send_message(
         "🗑️ Hevy unlinked — your encrypted API key was removed."
         if removed else "You don't have a linked Hevy account.",
@@ -15147,7 +15149,8 @@ async def hevy_sync_cmd(interaction: discord.Interaction) -> None:
     await interaction.followup.send(
         f"✅ Imported **{result['new']}** workout"
         f"{'s' if result['new'] != 1 else ''} — {result['lifts']} lifts, "
-        f"{result['volume_kg']:,} kg volume{prs}.{feed}{changes}",
+        f"{result['volume_kg']:,} kg {'known volume' if result.get('partial') else 'volume'}"
+        f"{prs}.{feed}{changes}",
     )
 
 
@@ -15236,28 +15239,20 @@ async def hevy_help_cmd(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(embed=embed)
 
 
-#: In-process cache of Hevy's exercise-template catalogue, keyed by template id.
-#: Templates carry the muscle group a workout payload omits, and the catalogue is
-#: ~400 near-static rows shared by every member (custom templates get their own
-#: unique ids, so one map cannot mix two members up). Cached for a day because a
-#: miss only costs a muscle-group breakdown, never an import.
-_HEVY_TEMPLATES: dict[str, dict] = {}
-_HEVY_TEMPLATES_AT: datetime | None = None
+# Custom template types belong to a specific link. A different member's
+# catalogue cannot tell us whether the recorded kg represent assistance.
+_HEVY_TEMPLATES: dict[int, tuple[str, datetime, dict[str, dict]]] = {}
 _HEVY_TEMPLATE_TTL = timedelta(days=1)
 
 
-async def _hevy_templates(api_key: str) -> dict[str, dict]:
-    """The exercise-template map, refreshed at most once a day.
-
-    Never raises: the muscle-group breakdown is a garnish on the feed embed, so
-    a failed or rate-limited catalogue fetch degrades to "no breakdown" rather
-    than failing the import that carries it.
-    """
-    global _HEVY_TEMPLATES, _HEVY_TEMPLATES_AT
+async def _hevy_templates(user_id: int, api_key: str, linked_at: str) -> dict[str, dict]:
+    """Use this link's last good catalogue during a transient outage."""
     now = datetime.now(timezone.utc)
-    if _HEVY_TEMPLATES and _HEVY_TEMPLATES_AT is not None:
-        if now - _HEVY_TEMPLATES_AT < _HEVY_TEMPLATE_TTL:
-            return _HEVY_TEMPLATES
+    cached = _HEVY_TEMPLATES.get(user_id)
+    if cached and cached[0] != linked_at:
+        cached = None
+    if cached and now - cached[1] < _HEVY_TEMPLATE_TTL:
+        return cached[2]
 
     def _fetch() -> dict[str, dict]:
         return hevy_client.index_templates(
@@ -15268,10 +15263,11 @@ async def _hevy_templates(api_key: str) -> dict[str, dict]:
         fetched = await bot.loop.run_in_executor(None, _fetch)
     except hevy_client.HevyError as exc:
         LOG.info("Hevy: exercise-template fetch failed: %s", type(exc).__name__)
-        return _HEVY_TEMPLATES
+        fetched = {}
+    if not db.hevy_link_current(user_id, linked_at):
+        return {}
     if fetched:
-        _HEVY_TEMPLATES = fetched
-        _HEVY_TEMPLATES_AT = now
+        _HEVY_TEMPLATES[user_id] = (linked_at, now, fetched)
         try:
             # Keep the dashboard's machine map in step with the catalogue —
             # same data, zero extra API calls. Operator overrides survive.
@@ -15280,7 +15276,7 @@ async def _hevy_templates(api_key: str) -> dict[str, dict]:
             )
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Hevy: failed to refresh the equipment map")
-    return _HEVY_TEMPLATES
+    return fetched or (cached[2] if cached else {})
 
 
 async def _hevy_announce_recanon() -> None:
@@ -15513,7 +15509,7 @@ def _hevy_exercise_line(
         else [f"{sets} set{'s' if sets != 1 else ''}"]
     )
     if detail:
-        bits.append(detail)
+        bits.append(f"Assistance · {detail}" if ex.get("assisted") else detail)
     elif ex.get("best_weight_kg"):
         reps = f"×{ex['best_reps']}" if ex.get("best_reps") else ""
         bits.append(f"top {ex['best_weight_kg']:g}kg{reps}")
@@ -15540,6 +15536,7 @@ def _hevy_prs(
     user_id: int, lifts: list[Lift],
 ) -> dict[str, tuple[float, float | None]]:
     """Use only Hevy history for records shown outside the private dashboard."""
+    lifts = [lift for lift in lifts if not lift.hevy_assisted]
     previous = db.bests_for_equipment(
         user_id, {lift.equipment for lift in lifts}, hevy_only=True,
     )
@@ -15591,8 +15588,10 @@ def _hevy_workout_embed(
         sets_str,
         f"**{summary.get('total_reps', 0):,}** reps",
     ]
-    if summary.get("has_lifts", True):
-        desc.append(f"**{summary['volume_kg']:,} kg** volume")
+    volume_source = summary.get("volume_source")
+    if summary.get("has_lifts", True) or volume_source == "note":
+        label = "external load only" if volume_source == "partial" else "volume"
+        desc.append(f"**{summary['volume_kg']:,} kg** {label}")
     distance = _hevy_distance_str(summary.get("distance_m"))
     if distance:
         desc.append(f"📍 **{distance}**")
@@ -15632,7 +15631,7 @@ def _hevy_workout_embed(
         name=f"🏋️ {member_name} finished a Hevy workout",
         url=profile_url or None,
     )
-    note = summary.get("description")
+    note = hevy_client.feed_description(summary.get("description"))
     if note:
         # The whole note, not the 60-character head _safe_label defaults to —
         # this is the member's own write-up of the session, and it was being
@@ -15683,7 +15682,9 @@ def _hevy_workout_embed(
         lines.pop()
         dropped += 1
 
-    split = hevy_client.muscle_split(summary, templates or {})
+    # A workout-level total cannot tell us how to apportion missing loads.
+    split = ([] if volume_source in ("partial", "note")
+             else hevy_client.muscle_split(summary, templates or {}))
     if len(split) > 1:
         total = sum(kg for _, kg in split) or 1
         # Eight, not six: crediting Hevy's secondary muscle groups turns a
@@ -15739,7 +15740,7 @@ def _hevy_backfill_embed(member_name: str, stats: dict) -> discord.Embed:
     desc = [
         f"**{stats['workouts']}** workouts",
         f"**{stats['lifts']}** lifts",
-        f"**{stats['volume_kg']:,} kg** total volume",
+        f"**{stats['volume_kg']:,} kg** {'known volume (partial)' if stats.get('partial') else 'total volume'}",
     ]
     embed = discord.Embed(
         title="📥 Hevy history synced",
@@ -15792,7 +15793,7 @@ def _hevy_import_workout(
             # This list arrives before /workouts/events. Replacing the stamp
             # here would make the actual edit look like an already-applied one.
             return None
-    summary = hevy_client.summarize_workout(workout)
+    summary = hevy_client.summarize_workout(workout, templates)
 
     def _stamp() -> None:
         try:
@@ -15982,7 +15983,7 @@ async def _hevy_apply_event(
         return "skipped-drift", None
     guild_id = prov_guild if prov_guild is not None else int(account_row["guild_id"])
 
-    summary = hevy_client.summarize_workout(workout)
+    summary = hevy_client.summarize_workout(workout, templates)
     lifts = hevy_client.workout_to_lifts(
         workout, templates, db.hevy_equipment_overrides(),
     )
@@ -16055,7 +16056,7 @@ async def _hevy_backfill_shapes(account_row, api_key: str, templates=None) -> in
         if workout is None:
             db.hevy_mark_gone(user_id, wid)  # deleted in Hevy: stop asking
             continue
-        summary = hevy_client.summarize_workout(workout)
+        summary = hevy_client.summarize_workout(workout, templates)
         db.hevy_record_shape(
             user_id, wid, summary.get("routine_id"), summary.get("title"),
             summary.get("start_time"), summary.get("updated_at"),
@@ -16089,12 +16090,14 @@ async def _hevy_backfill_details(row, api_key: str, templates) -> None:
             hevy_details.defer(db, uid, wid, unavailable=True)
             continue
         try:
-            summary = hevy_client.summarize_workout(workout)
+            summary = hevy_client.summarize_workout(workout, templates)
         except (TypeError, ValueError, AttributeError, OverflowError):
             hevy_details.defer(db, uid, wid)
             continue
         if not hevy_details.record(db, uid, wid, workout, summary, templates):
             hevy_details.defer(db, uid, wid)
+        else:
+            hevy_stats.record(db, uid, wid, summary)
 
 
 #: Pages of /workouts the deep-history walk fetches per account per poll.
@@ -16391,7 +16394,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
     # Fetched before the import loop, not just before the feed post: the
     # template's `type` decides whether a bodyweight lift's kg is assistance or
     # added load, and that has to be right at the moment the Lift is written.
-    templates = await _hevy_templates(api_key)
+    templates = await _hevy_templates(user_id, api_key, row["linked_at"])
 
     if not current():
         return result
@@ -16410,7 +16413,8 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
 
     result["new"] = len(imported)
     result["lifts"] = sum(len(r["lifts"]) for r in imported)
-    result["volume_kg"] = sum(r["summary"]["volume_kg"] for r in imported)
+    result["volume_kg"] = round(sum(r["summary"]["volume_kg"] for r in imported), 1)
+    result["partial"] = any(r["summary"].get("volume_source") == "partial" for r in imported)
     result["prs"] = sum(len(r["prs"]) for r in imported)
 
     if feed_channel is not None and imported and feed_id == HEVY_FEED_CHANNEL_ID:
@@ -16421,6 +16425,7 @@ async def _hevy_sync_account(row, *, force_backfill: bool = False) -> dict:
             stats = {
                 "workouts": result["new"], "lifts": result["lifts"],
                 "volume_kg": result["volume_kg"], "pr_count": result["prs"],
+                "partial": result["partial"],
                 "first": min(starts) if starts else None,
                 "last": max(starts) if starts else None,
             }
@@ -16629,8 +16634,8 @@ async def hevy_recent_cmd(
     if not workouts:
         await interaction.followup.send("No Hevy workouts found yet.")
         return
-    summary = hevy_client.summarize_workout(workouts[0])
-    templates = await _hevy_templates(api_key)
+    templates = await _hevy_templates(target.id, api_key, row["linked_at"])
+    summary = hevy_client.summarize_workout(workouts[0], templates)
     routines = await _hevy_routines(target.id, api_key, row["linked_at"])
     number = await _hevy_workout_total(api_key)
     if not db.hevy_link_current(target.id, row["linked_at"]):
