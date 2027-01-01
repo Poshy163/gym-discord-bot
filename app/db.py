@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import threading
 from collections import Counter
@@ -1165,6 +1166,10 @@ def hevy_scale_weight(conn: sqlite3.Connection, uid: int, start_time: str | None
     start = _scale_time(start_time)
     if start is None or start > datetime.now(UTC):
         return None
+    # fromisoformat truncates extra precision. A start even a nanosecond
+    # after a stored microsecond must still include that measurement.
+    if re.match(r"^.{19}[.,][0-9]{6}[0-9]*[1-9]", start_time):
+        start += timedelta(microseconds=1)
     # Both sides are UTC ISO strings. SQLite's datetime functions can round
     # microseconds to milliseconds and incorrectly include or exclude a tie.
     try:

@@ -51,6 +51,8 @@ def test_strict_prior_instant_across_timezones_and_same_millisecond():
         with db._read_snapshot() as conn:
             assert hevy_scale_weight(conn, OWNER, "2024-02-01T20:30:00.100002+10:30") == 77
             assert hevy_scale_weight(conn, OWNER, "2024-02-01T06:00:00.100003-04:00") == 78
+            assert hevy_scale_weight(conn, OWNER, "2024-02-01T10:00:00.100002000Z") == 77
+            assert hevy_scale_weight(conn, OWNER, "2024-02-01T10:00:00.100002001Z") == 78
             assert hevy_scale_weight(conn, OWNER, "2024-02-01T10:00:00.000001Z") == 76
             assert hevy_scale_weight(conn, OWNER, "2024-02-01T10:00:00.000Z") is None
             for invalid in (None, "", [], "2024-02-02", "2024-02-02T10:00:00", "invalid",
@@ -58,6 +60,17 @@ def test_strict_prior_instant_across_timezones_and_same_millisecond():
                 assert hevy_scale_weight(conn, OWNER, invalid) is None
         with closing(sqlite3.connect(":memory:")) as old:
             assert hevy_scale_weight(old, OWNER, BASE.isoformat()) is None
+
+
+def test_unusable_scale_times_and_invalid_latest_value_do_not_supply_a_load():
+    with closing(Database(":memory:")) as db:
+        _link(db)
+        db.set_bodyweight(0, OWNER, 73, BASE - timedelta(hours=2), home_assistant=True)
+        db.set_bodyweight(0, OWNER, 74, BASE.replace(tzinfo=None), home_assistant=True)
+        db.set_bodyweight(0, OWNER, 75, BASE + timedelta(hours=2), home_assistant=True)
+        assert _read(db, BASE + timedelta(minutes=30)) == 73
+        db.set_bodyweight(0, OWNER, float("inf"), BASE + timedelta(minutes=1), home_assistant=True)
+        assert _read(db, BASE + timedelta(minutes=30)) is None
 
 
 def test_scale_import_marks_bare_id_readings_and_preserves_corrections_until_deleted(tmp_path):

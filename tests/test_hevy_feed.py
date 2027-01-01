@@ -247,6 +247,15 @@ def test_scale_is_used_only_for_the_total_on_new_cards_and_personal_pages(db, wo
     channel.send.assert_awaited_once()
 
 
+def test_scale_supported_zero_volume_stays_visible_on_the_card(db, worker):
+    workout = scale_session(db, worker)
+    hevy_volume.configure(db, USER, True)
+    workout["exercises"] = [{"title": "Pull Up (Assisted)", "sets": [{"weight_kg": 90, "reps": 4}]}]
+    base = hevy_client.summarize_workout(workout)
+    summary = hevy_volume.for_feed(db, db.hevy_get(USER), workout, base, None)
+    assert "**0 kg** estimated volume" in worker._hevy_workout_embed("Alex", summary).description
+
+
 def test_scale_permission_cannot_carry_over_or_override_a_note(db, worker, monkeypatch):
     workout = scale_session(db, worker)
     row = db.hevy_get(USER)

@@ -15590,7 +15590,7 @@ def _hevy_workout_embed(
         f"**{summary.get('total_reps', 0):,}** reps",
     ]
     volume_source = summary.get("volume_source")
-    if summary.get("has_lifts", True) or volume_source == "note":
+    if summary.get("has_lifts", True) or volume_source in ("note", "scale"):
         label = {"partial": "external load only", "scale": "estimated volume"}.get(volume_source, "volume")
         desc.append(f"**{summary['volume_kg']:,} kg** {label}")
     distance = _hevy_distance_str(summary.get("distance_m"))
