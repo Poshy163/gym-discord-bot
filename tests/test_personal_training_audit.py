@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from app import cardio, personal, personal_apple, personal_workouts
+from app import cardio, hevy_stats, personal, personal_apple, personal_workouts
 from app.db import Database
 from app.parser import Lift
 from app.personal_training_audit import audit
@@ -60,6 +60,33 @@ def test_grouped_records_repeated_sets_and_phone_replays_are_not_duplicates(db):
     assert "1 additional phone" in result["Apple workouts"]["detail"]
     assert "1 repeated" in result["Lift sets"]["detail"]
     assert not any(r["review"] for r in result.values())
+
+
+def test_hevy_phone_delay_combines_a_single_session_without_rewriting_the_records(db):
+    db.meta_set(personal.OWNER, "1")
+    db.hevy_link(1, 0, "test")
+    db.hevy_mark_workout(1, "private-id")
+    db.hevy_record_shape(1, "private-id", None, "private title", START.isoformat(), None)
+    db.hevy_record_import(1, "private-id", 2)
+    db.add_lifts(0, 1, "private", [Lift("press", 45), Lift("press", 40)],
+                 hevy_workout_id="private-id", logged_at=START)
+    phone = dict(_workout("a", 4, "Traditional Strength Training"), source="Hevy",
+                 activeKcal=180, avgHr=108, maxHr=138)
+    phone.pop("route")
+    personal_apple.import_phone(db, 1, {"schema": personal_apple.SCHEMA, "workouts": [phone]})
+    assert hevy_stats.record(db, 1, "private-id", {"duration_seconds": 1769})
+    result = _report(db)
+    assert result["Training sessions"]["count"] == 1
+    assert "2 records" in result["Training sessions"]["detail"]
+    assert result["Lift sets"]["count"] == 2
+    assert not any(r["review"] for r in result.values())
+    data = personal.summary(db, 1, TZ)
+    assert data["hevy"]["workouts"][0]["duration_s"] == 1769
+    assert data["apple"][0]["duration_s"] == 1800
+    assert data["apple"][0]["max_heart_rate"] == 138
+    assert hevy_stats.record(db, 1, "private-id", {"duration_seconds": 200})
+    conflict = _report(db)["Training sessions"]
+    assert conflict["count"] == 2 and len(conflict["review"]) == 1
 
 
 def test_matching_manual_sets_are_only_review_hints(db):

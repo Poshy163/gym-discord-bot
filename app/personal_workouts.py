@@ -47,8 +47,8 @@ def _same_strava(apple, strava):
     return bool(duration and abs(apple["duration_s"] - duration) <= 2)
 
 
-def _matches(left, right, same):
-    """Only accept unambiguous pairs, allowing one second of rounding."""
+def _matches(left, right, same, *, window=1):
+    """Require a unique candidate on both sides of the start-time window."""
     by_second = defaultdict(list)
     for j, row in enumerate(right):
         start = _time(row.get("started_at"))
@@ -60,25 +60,44 @@ def _matches(left, right, same):
         start = _time(row.get("started_at"))
         if start is None:
             continue
-        indices = [j for second in range(int(start) - 1, int(start) + 2)
+        indices = [j for second in range(int(start) - window, int(start) + window + 1)
                    for other, j in by_second.get(second, ())
-                   if abs(start - other) <= 1 and same(row, right[j])]
+                   if abs(start - other) <= window and same(row, right[j])]
         uses.update(indices)
         if len(indices) == 1:
             candidates[i] = indices[0]
     return {i: j for i, j in candidates.items() if uses[j] == 1}
 
 
+def _hevy_candidate(apple, _hevy):
+    return ((apple.get("source_name") or "").strip().casefold() == "hevy"
+            or _activity_key(apple.get("activity")) == "strength")
+
+
+def _hevy_drift(apple, hevy):
+    """Corroborate a small clock difference between Hevy and its Health export."""
+    if ((apple.get("source_name") or "").strip().casefold() != "hevy"
+            or _activity_key(apple.get("activity")) != "strength"
+            or not hevy.get("lifts_linked")):
+        return False
+    start = _time(apple["started_at"])
+    duration = hevy.get("duration_s")
+    if duration is None:
+        # Older workouts can age out of the Hevy stats cache. Only allow a
+        # short delay in the phone copy when we cannot compare durations.
+        return 1 < start - _time(hevy["started_at"]) <= 5
+    end = _time(apple.get("ended_at"))
+    # The phone reports active time separately from elapsed time across pauses.
+    lengths = (apple.get("duration_s"), end - start if end is not None else None)
+    return any(n and n > 0 and abs(n - duration) <= min(60, min(n, duration) * .05)
+               for n in lengths)
+
+
 def groups(data: dict) -> list[dict]:
     """Reference the original API arrays so edits and import checks retain their IDs."""
     apple, hevy, strava = data["apple"], data["hevy"]["workouts"], data["strava"]["workouts"]
     rows = [{"apple": i} for i in range(len(apple))]
-    # Hevy has no end time. Require explicit attribution or a strength
-    # workout. A simultaneous walk or run is not a lift.
-    paired = _matches(apple, hevy, lambda a, h: (
-        (a.get("source_name") or "").strip().casefold() == "hevy"
-        or _activity_key(a.get("activity")) == "strength"
-    ))
+    paired = _matches(apple, hevy, _hevy_candidate)
     for i, j in paired.items():
         rows[i]["hevy"] = j
     for i, j in _matches(apple, strava, _same_strava).items():
@@ -91,6 +110,22 @@ def groups(data: dict) -> list[dict]:
         _activity_key(s.get("activity")) == "strength"
         or (h.get("title") and h["title"] == s.get("title") and s["title"] != "Workout")
     ))
+    # Exact pairs win. Check the wider window against *all* candidates so
+    # removing one matched record cannot make an ambiguous pair look unique.
+    for i, j in _matches(apple, hevy, _hevy_candidate, window=10).items():
+        if i in paired or j in used_hevy or not _hevy_drift(apple[i], hevy[j]):
+            continue
+        # Preserve a direct Hevy/Strava link, including its cardio log, only
+        # when the phone recording also agrees with that activity.
+        s = direct.get(j)
+        if s is not None and rows[i].get("strava") != s:
+            if s in used_strava or "strava" in rows[i] or not _same_strava(apple[i], strava[s]):
+                continue
+            rows[i]["strava"] = s
+            used_strava.add(s)
+        rows[i]["hevy"] = j
+        used_hevy.add(j)
+
     for i in range(len(hevy)):
         if i in used_hevy:
             continue

@@ -191,8 +191,9 @@ export function workoutHistory(data) {
     }).sort((a, b) => (Date.parse(b.start) || 0) - (Date.parse(a.start) || 0));
 }
 
-function workoutRow({ref, start, name, source, details, apple, strava, cardio}) {
-    const seconds = apple?.duration_s ?? (strava?.duration_s || (cardio ? cardio.minutes * 60 : null));
+function workoutRow({ref, start, name, source, details, apple, hevy, strava, cardio}) {
+    const seconds = apple?.duration_s ?? (strava?.duration_s || hevy?.duration_s ||
+        (cardio ? cardio.minutes * 60 : null));
     const distance = apple?.distance_m ?? strava?.distance_m;
     const metric = (label, value) => `<div><small>${label}</small>${value}</div>`;
     const time = fmt(start, {hour:'numeric', minute:'2-digit', second:'2-digit'});

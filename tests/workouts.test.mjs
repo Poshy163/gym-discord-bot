@@ -36,6 +36,32 @@ test('show short workouts in seconds and do not round partial minutes away', () 
     assert.equal(duration(3691), '1h 1m 31s');
 });
 
+test('a paired workout keeps phone metrics and the Hevy lift count under either filter', () => {
+    configure('Australia/Adelaide');
+    const controls = {};
+    const panel = {querySelector:key => controls[key] ??= {value:'', setAttribute(){}}};
+    linkedWorkouts(panel, {
+        apple:[{activity:'Strength', source_name:'Hevy', started_at:'2026-02-11T05:00:04Z',
+            duration_s:1800, active_kcal:180, avg_heart_rate:108, max_heart_rate:138}],
+        hevy:{workouts:[{title:'Press', started_at:'2026-02-11T05:00:00Z', lifts_linked:8, duration_s:1769},
+            {title:'Squat', started_at:'2026-02-09T05:00:00Z', lifts_linked:3, duration_s:1299}]},
+        strava:{workouts:[]}, cardio:[], workout_groups:[{apple:0, hevy:0}, {hevy:1}],
+    });
+    const results = () => controls['[data-results]'].innerHTML;
+    assert.match(results(), /21m 39s/);
+    controls.input.value = 'Press';
+    for (const filter of ['apple', 'hevy', 'matched']) {
+        controls['.workout-filter select'].value = filter;
+        controls.input.oninput();
+        const html = results();
+        assert.equal(html.match(/<li class="workout">/g)?.length, 1);
+        for (const label of ['Press', '8 lifts', 'iPhone · Hevy', '30m', '180 kcal', '108 bpm', 'Max 138 bpm']) {
+            assert.ok(html.includes(label), label);
+        }
+        assert.doesNotMatch(html, /29m 29s|Squat/);
+    }
+});
+
 test('history retains original metrics, source labels and editable cardio indices', () => {
     const data = {
         apple: [

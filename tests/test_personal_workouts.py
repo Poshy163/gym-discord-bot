@@ -34,6 +34,43 @@ def test_hevy_rounding_offset_and_zero_lifts():
     assert len(_check(apple=[WATCH], hevy=[HEVY])) == 2
 
 
+def test_hevy_export_with_clock_drift_needs_both_source_and_strength_evidence():
+    phone = dict(WATCH, source_name=" HeVy ", activity="Traditional Strength Training",
+                 started_at="2025-04-01T18:30:04+10:30", duration_s=596)
+    hevy = dict(HEVY, started_at=START, lifts_linked=8, duration_s=584)
+    pair = [{"apple": 0, "hevy": 0}]
+    assert _check(apple=[phone], hevy=[hevy]) == pair
+    assert _check(apple=[dict(phone, duration_s=300)], hevy=[hevy]) == pair  # paused
+    assert _check(apple=[phone], hevy=[dict(hevy, duration_s=None)]) == pair
+    for conflict in ({"duration_s": 320}, {"lifts_linked": 0}, {"lifts_linked": None},
+                     {"started_at": "2025-04-01T07:59:53Z"}, {"started_at": None}):
+        assert len(_check(apple=[phone], hevy=[dict(hevy, **conflict)])) == 2
+    for conflict in ({"activity": "Walking"}, {"source_name": "Watch"}, {"source_name": None}):
+        assert len(_check(apple=[dict(phone, **conflict)], hevy=[hevy])) == 2
+    # A cached duration can corroborate either direction. Without it the
+    # phone copy must start at most five seconds after the original.
+    earlier = dict(phone, started_at="2025-04-01T07:59:56Z")
+    assert _check(apple=[earlier], hevy=[hevy]) == pair
+    assert len(_check(apple=[earlier], hevy=[dict(hevy, duration_s=None)])) == 2
+    assert len(_check(apple=[dict(phone, started_at="2025-04-01T08:00:06Z")],
+                      hevy=[dict(hevy, duration_s=None)])) == 2
+
+
+def test_hevy_drift_preserves_unique_matches_and_existing_strava_links():
+    phone = dict(WATCH, source_name="Hevy", activity="Strength", started_at="2025-04-01T08:00:04Z")
+    hevy = dict(HEVY, started_at=START, lifts_linked=4, duration_s=596)
+    assert len(_check(apple=[phone, phone], hevy=[hevy])) == 3
+    assert len(_check(apple=[phone], hevy=[hevy, hevy])) == 3
+    exact = dict(hevy, started_at=phone["started_at"])
+    assert _check(apple=[phone], hevy=[hevy, exact]) == [{"apple": 0, "hevy": 1}, {"hevy": 0}]
+    # A separate near-starting phone workout cannot displace the direct link.
+    weights = dict(STRAVA, activity="WeightTraining")
+    assert _check(apple=[phone], hevy=[hevy], strava=[weights], cardio=[{"id": 55}]) == [
+        {"apple": 0, "hevy": 0, "strava": 0, "cardio": 0}]
+    assert _check(apple=[phone], hevy=[hevy], strava=[dict(weights, duration_s=20)]) == [
+        {"apple": 0}, {"hevy": 0, "strava": 0}]
+
+
 def test_watch_strava_and_linked_cardio_are_one_but_an_unlinked_log_stays_separate():
     cardio = [{"id": 4, "logged_at": START}, {"id": 55, "logged_at": START}]
     assert _check(apple=[WATCH], strava=[STRAVA], cardio=cardio) == [

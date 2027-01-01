@@ -107,13 +107,14 @@ def summary(db: Database, uid: int, tz) -> dict:
                 WHERE user_id=:owner AND hevy_workout_id IS NULL AND raw LIKE 'hevy:%'
                 GROUP BY stamp
             )
-            SELECT h.title, h.started_at, h.lifts_linked,
+            SELECT h.title, h.started_at, h.lifts_linked, s.duration_seconds AS duration_s,
                    CASE WHEN h.lifts_linked IS NULL AND legacy.n IS NOT NULL
                        AND NOT EXISTS (
                            SELECT 1 FROM hevy_imported other WHERE other.user_id=h.user_id
                            AND other.workout_id<>h.workout_id AND julianday(other.started_at)=legacy.stamp
                        ) THEN legacy.n END AS same_time_lifts
             FROM hevy_imported h LEFT JOIN legacy ON legacy.stamp=julianday(h.started_at)
+            LEFT JOIN hevy_workout_stats s ON s.user_id=h.user_id AND s.workout_id=h.workout_id
             WHERE h.user_id=:owner AND h.retracted_at IS NULL AND h.started_at IS NOT NULL
             ORDER BY h.started_at DESC
         """, {"owner": uid})]

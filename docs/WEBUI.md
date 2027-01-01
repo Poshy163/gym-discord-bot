@@ -75,6 +75,13 @@ chart range. Keep the file private. For a complete restore, use the
   from absolute loads. Set a lift goal or filter the history by exercise.
 - Manual lifts can be edited or deleted. Imported Hevy lifts are marked
   **Hevy**. Correct the source workout in Hevy.
+- **Workout history** groups a Hevy workout with its iPhone recording.
+  When starts differ by more than a second, the phone must identify Hevy
+  as the source of a strength workout with a single match and linked lifts.
+  Starts can differ by up to ten seconds when durations agree within 5%
+  and one minute. Without a saved Hevy duration, the phone can start up to
+  five seconds later. The combined entry shows the Hevy title and lifts
+  with the iPhone duration, energy and heart rate. Both originals stay intact.
 - **Log cardio** records an activity, minutes and effort. **New program**
   accepts a sequence such as `15m bike level 4, 10m rower`. Use
   **Log session** and rate the effort to update the next workout.
